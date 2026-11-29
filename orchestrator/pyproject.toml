@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reconduit"
+version = "0.1.0"
+description = "Orkestrasi recon domain dengan engine Go dan laporan Python"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["typer>=0.16", "rich>=13.9"]
+
+[project.scripts]
+reconduit = "reconduit.cli:app"
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.9"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+reconduit = ["bin/reconduit-engine", "bin/reconduit-engine.exe"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-m 'not integration'"
+markers = ["integration: membutuhkan entry point terpasang, engine Go asli, dan OpenSSL"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
