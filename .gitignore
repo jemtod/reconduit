@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# Binary engine hasil build
+orchestrator/src/reconduit/bin/reconduit-engine
+orchestrator/src/reconduit/bin/reconduit-engine.exe
+engine/reconduit-engine
+
+# Hasil pemindaian lokal
+results/
+
+# Local agent/environment metadata
+.agents/
+.codex/
+.aws/
