@@ -1,0 +1,93 @@
+name: CI
+
+"on":
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go ${{ matrix.go }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.22.x", "1.26.x"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Build engine
+        run: make build
+      - name: Unit tests with race detector
+        run: make test-go
+      - name: Check Go formatting and vet
+        run: |
+          test -z "$(gofmt -l engine)"
+          go -C engine vet ./...
+      - name: golangci-lint
+        if: matrix.go == '1.26.x'
+        uses: golangci/golangci-lint-action@v9.3.0
+        with:
+          version: v2.15.0
+          working-directory: engine
+          args: --config ../.golangci.yml
+
+  python:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: orchestrator/pyproject.toml
+      - name: Install Python package and dev tools
+        run: python -m pip install -e './orchestrator[dev]'
+      - name: Lint and unit tests without Go binary
+        run: make lint-python test-python PYTHON=python
+
+  integration:
+    name: Local CLI integration
+    needs: [go, python]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: "1.26.x"
+          cache: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: orchestrator/pyproject.toml
+      - name: Install Python package
+        run: python -m pip install -e './orchestrator[dev]'
+      - name: Verify OpenSSL fixture dependency
+        run: openssl version
+      - name: Build and run real CLI against local fixtures
+        run: make integration PYTHON=python
