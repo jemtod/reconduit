@@ -11,6 +11,8 @@ FIELDS = (
     "ip",
     "port",
     "open",
+    "status",
+    "latency_ms",
     "url",
     "status_code",
     "title",
@@ -19,6 +21,7 @@ FIELDS = (
 
 
 def iter_rows(result: ScanResult) -> Iterator[dict[str, str | int | bool]]:
+    port_details = {(item.ip, item.port): item for item in result.ports}
     for asset in result.assets:
         base = dict.fromkeys(FIELDS, "")
         base.update(target=result.domain, domain=asset["domain"], resolved=asset["resolved"])
@@ -29,7 +32,14 @@ def iter_rows(result: ScanResult) -> Iterator[dict[str, str | int | bool]]:
             if not host["ports"]:
                 yield host_row
             for port in host["ports"]:
-                port_row = {**host_row, "port": port["port"], "open": port["open"]}
+                details = port_details[(host["ip"], port["port"])]
+                port_row = {
+                    **host_row,
+                    "port": port["port"],
+                    "open": port["open"],
+                    "status": details.status,
+                    "latency_ms": details.latency_ms,
+                }
                 if not port["http"]:
                     yield port_row
                 for service in port["http"]:

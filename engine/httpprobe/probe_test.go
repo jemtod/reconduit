@@ -2,6 +2,7 @@ package httpprobe
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -28,7 +29,7 @@ func newProber(t *testing.T, config Config) *Prober {
 	return p
 }
 
-func endpoint(t *testing.T, rawURL string) internal.PortResult {
+func endpoint(t *testing.T, rawURL string) internal.ProbeEndpoint {
 	t.Helper()
 	u, err := url.Parse(rawURL)
 	if err != nil {
@@ -38,7 +39,7 @@ func endpoint(t *testing.T, rawURL string) internal.PortResult {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return internal.PortResult{IP: u.Hostname(), Port: port}
+	return internal.ProbeEndpoint{IP: u.Hostname(), Port: port}
 }
 
 func localServer(t *testing.T, handler http.HandlerFunc, tls bool) *httptest.Server {
@@ -55,7 +56,7 @@ func localServer(t *testing.T, handler http.HandlerFunc, tls bool) *httptest.Ser
 }
 
 func TestConfig(t *testing.T) {
-	for _, config := range []Config{{Concurrency: -1}, {Timeout: -1}, {MaxBodyBytes: -1}} {
+	for _, config := range []Config{{Concurrency: -1}, {Timeout: -1}, {MaxBodyBytes: -1}, {Rate: -1}, {Rate: MaxRate + 1}} {
 		if _, err := New(config); err == nil {
 			t.Fatalf("accepted config: %+v", config)
 		}
@@ -81,13 +82,55 @@ func TestProbeHTTP(t *testing.T) {
 	}, false)
 	p := newProber(t, Config{})
 	e := endpoint(t, s.URL)
-	got, err := p.Probe(context.Background(), []internal.PortResult{e, e})
+	got, err := p.Probe(context.Background(), []internal.ProbeEndpoint{e, e})
 	if err != nil || len(got) != 1 {
 		t.Fatalf("got %+v, err = %v", got, err)
 	}
-	want := internal.HttpResult{URL: s.URL, StatusCode: 202, Title: "Halo dunia & recon", ServerHeader: "reconduit-fixture"}
+	want := internal.HttpResult{IP: "127.0.0.1", URL: s.URL, StatusCode: 202, Title: "Halo dunia & recon", ServerHeader: "reconduit-fixture"}
 	if got[0] != want {
 		t.Fatalf("got %+v, want %+v", got[0], want)
+	}
+}
+
+func TestProbeVirtualHostPinsIPAndUsesDomainForHostAndSNI(t *testing.T) {
+	serverNames := make(chan string, 1)
+	requestHosts := make(chan string, 1)
+	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestHosts <- r.Host
+		_, _ = io.WriteString(w, "<title>virtual host</title>")
+	}))
+	s.Config.ErrorLog = log.New(io.Discard, "", 0)
+	s.TLS = &tls.Config{GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+		serverNames <- hello.ServerName
+		return nil, nil
+	}}
+	s.StartTLS()
+	t.Cleanup(s.Close)
+	e := endpoint(t, s.URL)
+	e.Domain = "virtual.example.test"
+	p := newProber(t, Config{InsecureTLS: true})
+	got, err := p.Probe(context.Background(), []internal.ProbeEndpoint{e})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("got %+v, err = %v", got, err)
+	}
+	if got[0].IP != "127.0.0.1" || got[0].Domain != e.Domain || !strings.HasPrefix(got[0].URL, "https://virtual.example.test:") {
+		t.Fatalf("result lost domain/IP association: %+v", got[0])
+	}
+	select {
+	case got := <-serverNames:
+		if got != e.Domain {
+			t.Fatalf("TLS SNI = %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no TLS SNI received")
+	}
+	select {
+	case got := <-requestHosts:
+		if got != e.Domain+":"+strconv.Itoa(e.Port) {
+			t.Fatalf("HTTP Host = %q", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no HTTP request received")
 	}
 }
 
@@ -98,12 +141,12 @@ func TestProbeTLS(t *testing.T) {
 		_, _ = io.WriteString(w, "<title>TLS lokal</title>")
 	}, true)
 	p := newProber(t, Config{})
-	got, err := p.Probe(context.Background(), []internal.PortResult{endpoint(t, s.URL)})
+	got, err := p.Probe(context.Background(), []internal.ProbeEndpoint{endpoint(t, s.URL)})
 	if err != nil || len(got) != 0 || requests.Load() != 0 {
 		t.Fatalf("untrusted TLS should fail without downgrade: %+v, %v", got, err)
 	}
 	p = newProber(t, Config{InsecureTLS: true})
-	got, err = p.Probe(context.Background(), []internal.PortResult{endpoint(t, s.URL)})
+	got, err = p.Probe(context.Background(), []internal.ProbeEndpoint{endpoint(t, s.URL)})
 	if err != nil || len(got) != 1 || got[0].URL != s.URL || got[0].Title != "TLS lokal" || requests.Load() != 1 {
 		t.Fatalf("explicit TLS opt-in: %+v, %v", got, err)
 	}
@@ -114,7 +157,7 @@ func TestProbeRedirectScope(t *testing.T) {
 	outside := localServer(t, func(w http.ResponseWriter, _ *http.Request) { escaped.Add(1); w.WriteHeader(200) }, false)
 	s := localServer(t, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, outside.URL, http.StatusFound) }, false)
 	p := newProber(t, Config{})
-	got, err := p.Probe(context.Background(), []internal.PortResult{endpoint(t, s.URL)})
+	got, err := p.Probe(context.Background(), []internal.ProbeEndpoint{endpoint(t, s.URL)})
 	if err != nil || len(got) != 1 || got[0].StatusCode != 302 || got[0].URL != s.URL || escaped.Load() != 0 {
 		t.Fatalf("redirect escaped scope or was lost: %+v, %v", got, err)
 	}
@@ -136,7 +179,7 @@ func TestProbeBodyLimits(t *testing.T) {
 				_, _ = io.WriteString(w, test.body)
 			}, false)
 			p := newProber(t, Config{MaxBodyBytes: test.limit})
-			got, err := p.Probe(context.Background(), []internal.PortResult{endpoint(t, s.URL)})
+			got, err := p.Probe(context.Background(), []internal.ProbeEndpoint{endpoint(t, s.URL)})
 			if err != nil || len(got) != 1 || got[0].Title != test.want {
 				t.Fatalf("got %+v, err = %v", got, err)
 			}
@@ -146,8 +189,8 @@ func TestProbeBodyLimits(t *testing.T) {
 
 func TestProbeValidationAndEmpty(t *testing.T) {
 	p := newProber(t, Config{})
-	for _, e := range []internal.PortResult{{IP: "example.com", Port: 80}, {IP: "127.0.0.1", Port: 0}, {IP: "127.0.0.1", Port: 65536}, {IP: "127.0.0.1", Port: -1}} {
-		if _, err := p.Probe(context.Background(), []internal.PortResult{e}); err == nil {
+	for _, e := range []internal.ProbeEndpoint{{IP: "example.com", Port: 80}, {IP: "127.0.0.1", Port: 0}, {IP: "127.0.0.1", Port: 65536}, {IP: "127.0.0.1", Port: -1}} {
+		if _, err := p.Probe(context.Background(), []internal.ProbeEndpoint{e}); err == nil {
 			t.Fatalf("accepted invalid endpoint: %+v", e)
 		}
 	}
@@ -166,7 +209,7 @@ func TestProbeClosedPort(t *testing.T) {
 	e := endpoint(t, "http://"+listener.Addr().String())
 	_ = listener.Close()
 	p := newProber(t, Config{Timeout: 50 * time.Millisecond})
-	got, err := p.Probe(context.Background(), []internal.PortResult{e})
+	got, err := p.Probe(context.Background(), []internal.ProbeEndpoint{e})
 	if err != nil || len(got) != 0 {
 		t.Fatalf("closed port: %+v, %v", got, err)
 	}
@@ -177,7 +220,7 @@ func TestProbeTimeout(t *testing.T) {
 	p := newProber(t, Config{InsecureTLS: true, Timeout: 50 * time.Millisecond})
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	got, err := p.Probe(ctx, []internal.PortResult{endpoint(t, s.URL)})
+	got, err := p.Probe(ctx, []internal.ProbeEndpoint{endpoint(t, s.URL)})
 	// A timed-out HTTPS request must not downgrade: the TLS-only fixture would
 	// respond with an HTTP 400 to plaintext, creating a misleading HTTP result.
 	if err != nil || len(got) != 0 {
@@ -200,7 +243,7 @@ func TestProbeCancellation(t *testing.T) {
 		s := localServer(t, func(_ http.ResponseWriter, r *http.Request) { cancel(); <-r.Context().Done() }, true)
 		p := newProber(t, Config{Concurrency: 1, InsecureTLS: true})
 		e := endpoint(t, s.URL)
-		got, err := p.Probe(ctx, []internal.PortResult{e, {IP: "127.0.0.1", Port: 1}})
+		got, err := p.Probe(ctx, []internal.ProbeEndpoint{e, {IP: "127.0.0.1", Port: 1}})
 		if !errors.Is(err, context.Canceled) || got != nil {
 			t.Fatalf("got %+v, err = %v", got, err)
 		}
@@ -213,7 +256,7 @@ func TestProbeConcurrencyAndOrder(t *testing.T) {
 	started := make(chan struct{}, 4)
 	release := make(chan struct{})
 	var active, peak atomic.Int32
-	var endpoints []internal.PortResult
+	var endpoints []internal.ProbeEndpoint
 	var urls []string
 	for i := 0; i < 4; i++ {
 		s := localServer(t, func(w http.ResponseWriter, r *http.Request) {

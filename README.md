@@ -1,83 +1,51 @@
-# reconduit
+<div align="center">
 
-A reconnaissance scanner for a single target domain, with a Go scanning engine
-and Python orchestration. The `reconduit` command runs passive Certificate
-Transparency enumeration through crt.sh, IPv4 DNS resolution, TCP connect scans,
-and HTTP/HTTPS probes, then produces JSON, CSV, and terminal reports.
+<h1>reconduit</h1>
 
-Current version: `0.1.0`. Build from source; precompiled releases are planned.
+<p><strong>A scoped domain reconnaissance CLI with a concurrent Go engine and Python reports.</strong></p>
 
-## Authorized use
+<p>
+  <a href="https://github.com/jemtod/reconduit/actions/workflows/ci.yml"><img src="https://github.com/jemtod/reconduit/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/jemtod/reconduit" alt="MIT License"></a>
+  <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.22%2B-00ADD8?logo=go" alt="Go 1.22 or newer"></a>
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python" alt="Python 3.11 or newer"></a>
+</p>
 
-Use this tool only within the official scope of an authorized bug bounty program,
-for research on your own domains, or for a pentest with written permission.
-Certificate Transparency entries and DNS records do not grant authorization to
-scan an asset. Check shared IP addresses and third-party infrastructure against
-the program's rules before scanning.
+</div>
 
-crt.sh enumeration is passive with respect to the target. DNS lookups, TCP
-connections, and HTTP GET requests are active operations. reconduit sends no
-exploit payloads, performs no raw SYN scans, and does not require root. Default
-concurrency is bounded, but it is not a connections-per-second rate limit.
-Increase concurrency only when the scope and target capacity allow it.
+`reconduit` maps one authorized domain into candidate subdomains, IPv4 addresses,
+TCP endpoints, and HTTP services. It saves results as JSON or CSV so you can
+review a scan later or compare it with an earlier report.
 
-## Architecture
+> Use reconduit only on domains and infrastructure you own or are explicitly
+> authorized to test. Certificate Transparency and DNS records do not grant
+> permission to scan an asset.
 
-Go handles network I/O using goroutines, a DNS worker pool, and semaphores that
-limit concurrent connections. Python launches a separate, stateless Go process
-for each stage, validates its JSON output, joins asset relationships, and formats
-reports. This combines native Go concurrency with Python's scripting and
-reporting tools without a daemon or cross-language bindings.
+## Contents
 
-```mermaid
-flowchart TD
-    CLI[Python CLI: reconduit scan] --> CT[crt.sh: passive candidates]
-    CT --> Names[Normalize, scope-filter, deduplicate, seed apex]
-    Names --> DNS[Go: resolve IPv4]
-    DNS --> IP[Unique resolved IP addresses]
-    IP --> TCP[Go: TCP connect scan]
-    TCP --> Open[Open endpoints]
-    Open --> HTTP[Go: HTTP/HTTPS probe]
-    HTTP --> Report[Python: join domains, IPs, ports, HTTP]
-    Report --> JSON[JSON]
-    Report --> CSV[CSV]
-    Report --> Terminal[Rich terminal summary]
-    DNS -->|skip-portscan| Report
-```
+- [What it does](#what-it-does)
+- [Quick start](#quick-start)
+- [Run a scan](#run-a-scan)
+- [Work with reports](#work-with-reports)
+- [Scope and scan behavior](#scope-and-scan-behavior)
+- [Architecture](#architecture)
+- [Development](#development)
+- [Reference](#reference)
+- [License](#license)
 
-```text
-reconduit/
-├── engine/
-│   ├── go.mod
-│   ├── main.go                  # Subcommands and JSON stdin/stdout
-│   ├── main_test.go
-│   ├── internal/types.go        # Shared JSON contract
-│   ├── resolver/                # Concurrent IPv4 DNS lookups and tests
-│   ├── portscan/                # TCP connect scanning and tests
-│   └── httpprobe/               # HTTP/TLS probing and tests
-├── orchestrator/
-│   ├── pyproject.toml
-│   ├── LICENSE                  # License included in Python distributions
-│   ├── src/reconduit/
-│   │   ├── cli.py
-│   │   ├── __main__.py
-│   │   ├── pipeline.py
-│   │   ├── bin/                 # Engine produced by make build
-│   │   ├── core/                # crtsh_client, go_bridge, models
-│   │   └── report/              # JSON, CSV, terminal, and atomic file writes
-│   └── tests/                   # Mocked unit tests and local integration tests
-├── Makefile
-├── .golangci.yml
-├── .github/workflows/ci.yml
-├── LICENSE
-└── README.md
-```
+## What it does
 
-## Install from source
+- Finds candidate subdomains from crt.sh Certificate Transparency data.
+- Resolves IPv4 addresses, then checks selected TCP ports with connect scans.
+- Probes open endpoints over HTTP and HTTPS, using the candidate domain for
+  virtual-host routing and TLS SNI.
+- Produces terminal summaries and JSON or CSV reports.
+- Converts saved JSON reports and compares scans without making network requests.
 
-Requirements: **Go 1.22+**, **Python 3.11+**, GNU Make, and access to download
-Python dependencies. Linux is the currently tested platform. Integration tests
-also require OpenSSL; the Go race detector requires CGO and a C toolchain.
+## Quick start
+
+Build from source with **Go 1.22+**, **Python 3.11+**, GNU Make, and network
+access to install Python dependencies. Linux is the currently tested platform.
 
 ```bash
 git clone https://github.com/jemtod/reconduit.git
@@ -86,157 +54,280 @@ make build
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -e './orchestrator[dev]'
-reconduit version
 reconduit --help
 ```
 
-For runtime use only, run `pip install -e orchestrator/` without the `dev` extra.
-`make build` places the engine at
-`orchestrator/src/reconduit/bin/reconduit-engine`, where Python finds it as a
-package resource. The build uses `-trimpath -buildvcs=false` and works without
-Git metadata. To compile without Make:
-
-```bash
-mkdir -p orchestrator/src/reconduit/bin
-go -C engine build -trimpath -buildvcs=false -o ../orchestrator/src/reconduit/bin/reconduit-engine .
-```
-
-If the default Go cache is not writable:
-
-```bash
-GOCACHE=/tmp/reconduit-go-cache make build
-```
-
-`python -m reconduit` provides the same CLI. Rebuild with `make build` after
-changing Go source; an editable Python installation does not compile the engine.
-
-## Usage
-
-The following commands use `example.com` to illustrate syntax. Replace it with a
-domain you own or are explicitly authorized to test; these examples do not grant
-permission to scan that domain.
+Run a scan against a domain in your authorized scope:
 
 ```bash
 reconduit scan example.com -o results.json
-reconduit scan example.com --ports 80,443,8080 --concurrency 50 -o results.json
+```
+
+The example domain shows command syntax only. Replace it with an authorized
+target. The first scan writes `results.json`; without `-o`, reconduit saves to
+`results/<domain>.json`.
+
+`make build` places the Go engine at
+`orchestrator/src/reconduit/bin/reconduit-engine`. Rebuild it after changing Go
+source. To install only runtime dependencies, use
+`python -m pip install -e orchestrator/` instead of the `dev` extra.
+
+## Run a scan
+
+```bash
+# Choose ports and adjust the TCP/HTTP request rate
+reconduit scan example.com --ports 80,443,8080 --rate 5 -o scan.json
+
+# Resolve names without TCP scanning or HTTP probing
 reconduit scan example.com --skip-portscan -o dns.json
-reconduit scan example.com -o results.csv
+
+# Write CSV directly to standard output
 reconduit scan example.com --format csv -o -
 
-reconduit report results.json
-reconduit report results.json --format csv -o results.csv
-reconduit report results.json --format json -o formatted.json
-reconduit report results.json --format csv > results.csv
+# Convert a saved JSON report
+reconduit report scan.json --format csv -o scan.csv
+
+# Compare two saved reports for the same target
+reconduit diff previous.json scan.json
+
+# Show CLI and detected engine versions
 reconduit version
 ```
 
-Without `-o`, scans save `results/<domain>.json`; `--format csv` changes the
-default to `results/<domain>.csv`. If `--format` is omitted, a `.csv` destination
-selects CSV and other extensions select JSON. An explicit format overrides the
-extension. Parent directories are created as needed. Existing destination files
-are replaced atomically after the complete report is written to a temporary file.
+`--skip-portscan` stops after Certificate Transparency enumeration and DNS
+resolution. It still makes network requests and is not a passive scan.
 
-`--skip-portscan` stops after CT enumeration and DNS resolution, skipping both TCP
-scanning and HTTP probing. It is not a fully passive mode. The apex target is
-always included, even when CT returns no candidates. CT names are normalized to
-lowercase/IDNA, wildcard prefixes are removed, multiline SAN entries are split,
-and names outside the apex or `.target` suffix boundary are discarded. Shared
-IPs are scanned once. CT or engine failures stop the pipeline instead of producing
-a successful partial report.
-
-| Additional scan flag | Purpose |
+| Option | Purpose |
 | --- | --- |
-| `--engine /path/reconduit-engine` | Select a custom Go engine binary |
-| `--process-timeout 600` | Total timeout per Go subprocess in seconds; default 300 |
-| `--insecure-tls` | Explicitly disable certificate verification; verification is enabled by default |
-| `--concurrency N` | Override concurrency across Go stages; omitted uses each stage's default |
+| `-o`, `--output PATH` | Write a report to a file. Use `-` for standard output. |
+| `--format {json,csv}` | Select the scan report format. By default, `.csv` selects CSV and other extensions select JSON. |
+| `--ports 80,443` | Set comma-separated ports from `1` to `65535`. Ranges such as `80-90` are not supported. |
+| `--concurrency N` | Set the concurrency limit for Go stages. |
+| `--rate N` | Limit TCP attempts and HTTP requests per second in each stage. Default: `10`. |
+| `--process-timeout SECONDS` | Set the total timeout for each Go subprocess. Default: `300`. |
+| `--insecure-tls` | Disable TLS certificate verification for HTTP probes. |
+| `--engine PATH` | Use a specific Go engine binary. |
+| `--skip-portscan` | Stop after CT enumeration and DNS resolution. |
 
-Rich status messages go to stderr. For file output, a terminal summary of up to
-20 rows goes to stdout. With `-o -`, stdout contains only JSON/CSV and the summary
-moves to stderr. Target text is displayed literally without Rich markup or
-terminal control characters. Long titles may be truncated in the summary; use
-the report for the full collected values. CLI messages currently use Indonesian.
+Run `reconduit scan --help` or `reconduit --help` for the full CLI help. Status
+messages go to stderr. When writing to a file, the terminal summary goes to
+stdout. With `-o -`, stdout contains only JSON or CSV and the summary moves to
+stderr. Some CLI status and error messages are currently in Indonesian.
 
-`report` reads an existing supported JSON report without contacting CT or running
-the engine. Its default format is `terminal`; JSON/CSV without `-o` goes to stdout.
-Terminal format does not accept an output file. Conversion cannot overwrite its
-source file.
+## Work with reports
 
-## Scan defaults and limitations
+`reconduit report` reads an existing JSON report without contacting crt.sh or
+running the Go engine. Its default format is a terminal summary. JSON and CSV
+output go to stdout unless you provide `-o PATH`. Terminal output does not accept
+an output file, and conversion cannot overwrite its source file.
+
+`reconduit diff OLD.json NEW.json` compares reports for the same target. It lists
+added or removed domains, IPs, TCP endpoints, and HTTP services, along with
+changes in endpoint state. It does not make network requests.
+
+Scan output files are written atomically after the complete report is ready.
+Reconduit creates missing parent directories and replaces an existing
+destination file only after the new report has been written successfully.
+
+## Scope and scan behavior
+
+Reconduit uses crt.sh for passive Certificate Transparency enumeration. DNS
+lookups, TCP connections, and HTTP GET requests actively contact infrastructure.
+The scanner sends no exploit payloads, performs no raw SYN scans, and does not
+require root. TCP and HTTP concurrency is bounded; each stage is paced to 10
+operations per second by default. Set `--rate` and `--concurrency` only when the
+program scope and target capacity allow it.
+
+Reconduit always includes the apex domain, even when crt.sh returns no candidates.
+It normalizes candidate names to lowercase IDNA, removes wildcard prefixes,
+splits multiline SAN entries, and keeps only the apex and its subdomains. Each
+unique IP is TCP-scanned once; HTTP probes remain domain-specific to preserve
+Host and TLS SNI. A crt.sh or engine failure stops the pipeline instead of
+returning a successful partial report.
+
+Review the program rules for shared IPs and third-party infrastructure before
+scanning. Certificate Transparency records and DNS resolution identify possible
+assets; they do not establish ownership or authorization.
+
+## Architecture
+
+```mermaid
+flowchart TD
+    CLI[Python CLI] --> CT[crt.sh candidates]
+    CT --> Names[Normalize and filter names, add apex]
+    Names --> DNS[Go: resolve IPv4]
+    DNS --> IP[Unique resolved IPs]
+    IP --> TCP[Go: TCP connect scan]
+    TCP --> Open[Open endpoints]
+    Open --> HTTP[Go: HTTP and HTTPS probes]
+    HTTP --> Report[Python: join and format results]
+    Report --> JSON[JSON]
+    Report --> CSV[CSV]
+    Report --> Terminal[Terminal summary]
+    DNS -->|skip-portscan| Report
+```
+
+Go handles network I/O with goroutines, a DNS worker pool, and semaphores that
+limit concurrent connections. Python starts a separate Go process for each
+stage, validates its JSON output, joins domain-to-IP relationships, and writes
+reports. The tools communicate through stdin and stdout; there is no daemon or
+cross-language binding.
+
+```text
+reconduit/
+├── engine/                 Go engine and tests
+│   ├── internal/           Shared types and request pacing
+│   ├── resolver/           Concurrent IPv4 DNS lookups
+│   ├── portscan/           TCP connect scans
+│   └── httpprobe/          HTTP and TLS probes
+├── orchestrator/           Python CLI, pipeline, reports, and tests
+├── Makefile                Build, test, lint, and integration targets
+└── .github/workflows/ci.yml
+```
+
+## Development
+
+Install the development extra from the repository root, then run the checks you
+need:
+
+```bash
+python -m pip install -e './orchestrator[dev]'
+make build
+make test
+make lint
+make integration PYTHON=python
+```
+
+`make test` runs Go race tests and Python unit tests. Integration tests use local
+fixtures and require OpenSSL; they do not scan public targets. The Go race
+detector requires CGO and a C toolchain. `make integration` builds the engine
+before running its tests. `make check PYTHON=python` runs lint, unit, and
+integration checks.
+
+| Make target | Purpose |
+| --- | --- |
+| `build` | Compile the Go engine into the Python package. |
+| `test`, `test-go`, `test-python` | Run all unit tests or one language's tests. |
+| `lint`, `lint-go`, `lint-python` | Run Go and Python formatting and lint checks. |
+| `integration` | Build the engine and run local CLI integration tests. |
+| `check` | Run lint, unit tests, and integration tests. |
+| `clean` | Remove generated engine binaries. |
+
+## Reference
+
+<details>
+<summary>Defaults and limitations</summary>
+
+### Stage defaults
 
 | Stage | Concurrency | Timeout | Behavior |
 | --- | --- | --- | --- |
-| crt.sh | One GET | 30 seconds per I/O operation | 16 MiB body limit, no automatic retries or redirects |
-| DNS | 20 workers | 3 seconds per lookup | A records/IPv4 only, system resolver |
-| TCP | 20 connections | 750 ms per connection | Connect and close without sending a payload |
-| HTTP | 10 endpoints | 3 seconds per protocol attempt | GET root, HTTPS first, HTTP fallback |
+| crt.sh | One GET | 30 seconds per I/O operation | 16 MiB body limit; up to two retries for request errors, HTTP 429, and 5xx; honors bounded `Retry-After`; does not follow redirects. |
+| DNS | 20 workers | 3 seconds per lookup | A records and IPv4 only, using the system resolver. |
+| TCP | 20 connections | 750 ms per connection | Connects and closes without sending a payload. CLI rate default: 10 attempts per second. |
+| HTTP | 10 endpoints | 3 seconds per protocol attempt | GETs the root path, tries HTTPS first, then HTTP when eligible. CLI rate default: 10 requests per second. |
 
 Default ports:
-`21,22,25,53,80,110,139,143,443,445,587,993,995,3306,3389,5432,6379,8000,8080,8443`.
-Custom ports are comma-separated integers in `1..65535`, not ranges such as `80-90`.
 
-- A resolved IPv4 address is not proof that a host is live. Failed or timed-out
-  lookups are unresolved; multiple A records produce multiple host results.
-- `open: false` can mean connection refusal, timeout, or another network failure.
-  Closed and filtered ports are not distinguished.
-- HTTP redirects are not followed, to avoid leaving the target. IP probes ignore
-  proxy environment variables; the crt.sh client uses normal urllib behavior.
+```text
+21,22,25,53,80,110,139,143,443,445,587,993,995,3306,3389,5432,6379,8000,8080,8443
+```
+
+### Results and limitations
+
+- A resolved IPv4 address does not prove that a host is live. Failed or timed-out
+  lookups are unresolved. Multiple A records produce multiple host results.
+- TCP results include `open`, a status (`open`, `refused`, `timeout`,
+  `unreachable`, or `error`), and `latency_ms`. A connect scan cannot reliably
+  identify filtered ports.
+- HTTP redirects are not followed. IP probes ignore proxy environment variables;
+  the crt.sh client uses normal `urllib` behavior.
 - HTTPS timeouts and certificate verification failures do not trigger an HTTP
-  downgrade. Self-signed or mismatched certificates may cause an endpoint to be
-  omitted unless `--insecure-tls` is selected. At most one HTTP result is returned
-  per endpoint.
-- HTTP uses IP literals. Domain-based virtual hosts, Host headers, and SNI are
-  not supported yet, so responses may differ from requests using the domain name.
+  downgrade. A self-signed or mismatched certificate may cause an endpoint to be
+  omitted unless `--insecure-tls` is selected. Each endpoint returns at most one
+  HTTP result.
+- HTTP requests use the candidate domain for the `Host` header and TLS SNI while
+  pinning the socket to its resolved IP. This supports virtual hosts without a
+  second DNS lookup.
 - HTTP bodies are limited to 1 MiB, headers to 64 KiB, and titles to 512 Unicode
-  characters. Title extraction uses a best-effort regular expression rather than
-  a full HTML parser. Scripts, unusual HTML, or non-UTF-8 encodings can produce
-  inaccurate titles. Status and headers remain available if body reading fails
-  after a response is received.
-- The crt.sh timeout is an I/O timeout, not a total deadline for a slow response.
-  CT enumeration is not guaranteed to be complete or continuously available.
-- Domain validation checks DNS syntax and label boundaries, not the Public Suffix
-  List, asset ownership, or authorization. The Go TCP/HTTP packages accept IPv6,
-  but the main pipeline uses IPv4 DNS results. Windows is not verified.
+  characters. Title extraction uses a best-effort regular expression, so unusual
+  HTML or encodings can produce inaccurate titles. Status and headers remain
+  available if body reading fails after a response arrives.
+- The crt.sh timeout limits I/O operations, not the total time for a slow
+  response. CT enumeration may be incomplete or unavailable.
+- Domain validation checks DNS syntax and label boundaries. It does not check the
+  Public Suffix List, asset ownership, or authorization. The Go TCP and HTTP
+  packages accept IPv6, but the main pipeline uses IPv4 DNS results. Windows has
+  not been verified.
 
-## Go and Python contract
+</details>
 
-Go field definitions live in [types.go](engine/internal/types.go), mirrored by
-Python dataclasses in [models.py](orchestrator/src/reconduit/core/models.py).
-Each engine invocation runs one stage and exits. Python writes exactly one UTF-8
-JSON array to stdin, closes stdin, reads stdout, and checks the exit code. There
-is no daemon or persistent state. Settings are flags, not a JSON wrapper. Input
-is limited to 16 MiB. Empty arrays produce `[]`, never `null`.
+<details>
+<summary>Report formats</summary>
 
-| Subcommand | stdin | stdout |
+JSON reports use `schema_version: 2` and include the target domain, UTC start and
+finish times, options, and results in `subdomains`, `hosts`, `ports`, and `http`.
+The `assets` field joins domain, host/IP, port, and HTTP results. The `summary`
+field counts candidate domains (including the apex), resolved domains, resolved
+IPs, open endpoints, and HTTP services. The loader also accepts schema version 1
+reports and infers legacy TCP status as `unknown` when an older result had
+`open: false`.
+
+CSV has one row per domain/IP/port/service relationship:
+
+```text
+target,domain,resolved,ip,port,open,status,latency_ms,url,status_code,title,server_header
+```
+
+Shared IPs appear under each related domain. Unresolved domains, IPs without a
+port scan, closed ports, and non-web endpoints remain in the report; unavailable
+fields are empty. Booleans use `true` or `false`. CSV output prefixes potential
+spreadsheet formula strings with an apostrophe; JSON keeps the original text.
+
+</details>
+
+<details>
+<summary>Go engine interface</summary>
+
+Go field definitions live in [types.go](engine/internal/types.go) and are mirrored
+by Python dataclasses in
+[models.py](orchestrator/src/reconduit/core/models.py). Each engine invocation
+runs one stage and exits. Python sends one UTF-8 JSON array to stdin, closes
+stdin, reads stdout, and checks the process exit code. Settings are command-line
+flags, not a JSON wrapper. Input is limited to 16 MiB. Empty arrays return `[]`,
+not `null`.
+
+| Subcommand | Example input | Example output |
 | --- | --- | --- |
 | `resolve` | `["example.com"]` | `[{"domain":"example.com","ip":"192.0.2.1","resolved":true}]` |
-| `portscan` | `["192.0.2.1"]` | `[{"ip":"192.0.2.1","port":443,"open":true}]` |
-| `httpprobe` | `[{"ip":"192.0.2.1","port":443}]` | `[{"url":"https://192.0.2.1:443","status_code":200,"title":"Example","server_header":"fixture"}]` |
+| `portscan` | `["192.0.2.1"]` | `[{"ip":"192.0.2.1","port":443,"open":true,"status":"open","latency_ms":4}]` |
+| `httpprobe` | `[{"ip":"192.0.2.1","port":443,"domain":"www.example.com"}]` | `[{"ip":"192.0.2.1","domain":"www.example.com","url":"https://www.example.com:443","status_code":200,"title":"Example","server_header":"fixture"}]` |
 
-These addresses and responses illustrate the schema; they are not scan results.
+The example addresses and responses document the schema. They are not scan
+results.
 
 | Model | Fields |
 | --- | --- |
 | `Subdomain` | `domain: str` |
 | `HostResult` | `domain: str`, `ip: str`, `resolved: bool` |
-| `PortResult` | `ip: str`, `port: int`, `open: bool` |
-| `HttpResult` | `url: str`, `status_code: int`, `title: str`, `server_header: str` |
+| `PortResult` | `ip: str`, `port: int`, `open: bool`, `status: str`, `latency_ms: int` |
+| `ProbeEndpoint` | `ip: str`, `port: int`, optional `domain: str` |
+| `HttpResult` | `ip: str`, `domain: str`, `url: str`, `status_code: int`, `title: str`, `server_header: str` |
 
-`Subdomain` is used by Python enumeration; resolver input is an array of strings.
-Failed lookups use `ip: ""` and `resolved: false`. Titles and server headers may
-be empty. Failed probes produce no item.
-
-Probe input accepts and ignores an optional `open` field: callers must filter to
-open ports first. Go results always include `open`. Python rejects missing or
-extra result fields and does not silently coerce types, including booleans used
-as integers. Resolver output follows input domain order, with unique IPv4 addresses
-sorted within each domain. Scanner IP/port duplicates and probe endpoint
-duplicates are removed, retaining first occurrence order.
+Resolver input is an array of domain strings. Failed lookups use `ip: ""` and
+`resolved: false`. Titles and server headers may be empty; failed probes produce
+no item. Probe input can include a domain for HTTP Host and TLS SNI while the
+connection stays pinned to the IP. Callers must filter for open ports first.
 
 The engine rejects `null`, null object fields, wrong types, unknown fields, and
-trailing input after the array. Diagnostics and help go to stderr; stdout is
-reserved for results. The `version` command is an exception: it prints
-`reconduit-engine 0.1.0` without reading stdin.
+trailing input. Diagnostics and help go to stderr; stdout is reserved for
+results. `version` prints the engine version without reading stdin. The Python
+bridge rejects missing or extra fields and does not coerce types. Resolver output
+follows input order and sorts unique IPv4 addresses within each domain. Duplicate
+IP/port scans and identical probe endpoints are removed, retaining first-seen
+order; distinct domains on one IP are probed separately.
+
+Run the engine directly after `make build`:
 
 ```bash
 ENGINE=./orchestrator/src/reconduit/bin/reconduit-engine
@@ -244,69 +335,29 @@ printf '["127.0.0.1"]\n' | "$ENGINE" resolve --workers 2 --timeout 1s
 printf '[]\n' | "$ENGINE" portscan --ports 80,443 --concurrency 2
 printf '[]\n' | "$ENGINE" httpprobe --timeout 2s --max-body-bytes 1048576
 "$ENGINE" version
-"$ENGINE" httpprobe --help
 ```
 
-Resolver flags include `--workers`/`--concurrency`; scanner and probe use
-`--concurrency`. All stages accept `--timeout` in Go duration syntax (`750ms`,
-`3s`). Probe also accepts `--max-body-bytes` and `--insecure-tls`. CLI values must
-be positive. The Go package APIs use defaults for zero-valued configuration and
-reject negative values.
+Resolver supports `--workers` and `--concurrency`; scanner and probe stages use
+`--concurrency`. TCP and HTTP accept `--rate` operations per second. Direct Go
+engine calls use `0` to disable pacing, while the Python CLI defaults to 10.
+Stages accept `--timeout` in Go duration syntax, such as `750ms` or `3s`. Probe
+also accepts `--max-body-bytes` and `--insecure-tls`. CLI values must be positive.
 
-Binary selection order is the explicit `binary_path`, `RECONDUIT_ENGINE`, then
-the package resource `reconduit/bin/reconduit-engine`. Failure at the selected
-location does not silently fall back. Subprocesses use an argument list with
-`shell=False`, explicit UTF-8, and a total process timeout.
+The engine binary is selected from the explicit `--engine` path, then
+`RECONDUIT_ENGINE`, then the packaged `reconduit/bin/reconduit-engine` resource.
+If the selected binary is missing or fails, reconduit does not silently fall
+back to another path. Subprocesses use an argument list with `shell=False`,
+explicit UTF-8, and a total timeout.
 
-| Python exception | Condition |
-| --- | --- |
-| `EngineNotFoundError` | Selected binary/resource is missing |
-| `EngineExecutionError` | OS execution error or nonzero exit; retains stage, returncode, stderr |
-| `EngineTimeoutError` | Total subprocess timeout; process is killed and waited for |
-| `EngineProtocolError` | Output violates UTF-8, JSON, schema, or version format |
+</details>
 
-All inherit from `GoBridgeError`. CT errors inherit from `CrtshError`:
-`CrtshRequestError`, `CrtshHTTPError` (status and Retry-After), and
-`CrtshProtocolError`. Invalid local argument types raise `TypeError`; invalid
-values raise `ValueError`. Individual lookup or connection failures are normal
-scan results rather than automatic process failures.
+<details>
+<summary>Testing, CI, and distribution</summary>
 
-| Exit code | Python CLI | Go engine |
-| --- | --- | --- |
-| `0` | Completed | Completed/help/version |
-| `1` | CT/engine/report/I/O error | Runtime/cancellation/stdout write error |
-| `2` | Invalid arguments/configuration | Invalid arguments/configuration/stdin |
-| `130` | Ctrl+C during scan | Not used; scan SIGINT/SIGTERM returns `1` |
-
-## Report format
-
-JSON reports contain `schema_version: 1`, the target domain, UTC `started_at` and
-`finished_at` timestamps, `options`, and stage results in `subdomains`, `hosts`,
-`ports`, and `http`. `assets` joins domain → host/IP → port → HTTP results.
-Unresolved domains have `resolved: false` and `hosts: []`. `summary` contains
-`candidate_domains` (including the apex seed), `resolved_domains`, `resolved_ips`,
-`open_endpoints`, and `http_services`. A requested port list of `null`/`[]` selects
-Go defaults; null concurrency preserves stage defaults. Loading a report validates
-its schema, timestamps, relationships, and summary/assets consistency.
-
-CSV has one row per domain/IP/port/service relationship:
-
-```text
-target,domain,resolved,ip,port,open,url,status_code,title,server_header
-```
-
-Shared IPs appear under each related domain. Unresolved domains, IPs without a
-port scan, closed ports, and non-web endpoints are retained; unavailable fields
-are empty. Booleans are `true`/`false`. Potential spreadsheet formula strings are
-prefixed with an apostrophe; JSON retains the original text.
-
-## Test without internet scans
-
-Install the `dev` extra first. Unit tests use mocks and loopback servers without
-querying public crt.sh. Separate integration tests run the installed CLI and real
-Go binary against local CT HTTPS and HTTP/HTTPS target fixtures on random ports.
-OpenSSL creates a temporary CA used only by the test subprocess environment,
-without changing the system trust store. TLS verification remains enabled.
+Python unit tests use mocks and loopback servers without querying public crt.sh.
+Integration tests run the installed CLI and real Go binary against local CT,
+HTTP, and HTTPS fixtures on random ports. OpenSSL creates a temporary test CA
+without changing the system trust store. TLS verification stays enabled.
 
 ```bash
 make lint-python test-python PYTHON=python
@@ -314,112 +365,27 @@ make test-go
 make integration PYTHON=python
 ```
 
-`make integration` builds the engine first. Missing binaries or entry points fail
-with setup instructions rather than skipping. Default pytest configuration
-excludes the integration marker, so Python unit tests need neither Go nor OpenSSL.
-After building, integration tests can also be run explicitly:
-
-```bash
-python -m pytest orchestrator/tests/integration -m integration -v
-```
-
-Full Go lint uses golangci-lint **v2.15.0**, which requires Go 1.26+ to install
-from source; the engine minimum remains Go 1.22:
+Full Go lint uses golangci-lint v2.15.0, which requires Go 1.26+ to install from
+source. The engine itself supports Go 1.22+. To run the complete local suite:
 
 ```bash
 GOBIN="$PWD/.venv/bin" go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
 make check PYTHON=python
 ```
 
-For custom tool paths or writable caches:
+The [CI workflow](.github/workflows/ci.yml) checks Go 1.22 and 1.26, Python 3.11
+and 3.14, and local-fixture integration tests on Ubuntu 24.04. Check GitHub
+Actions for the current hosted results.
 
-```bash
-GOCACHE=/tmp/reconduit-go-cache GOLANGCI_LINT_CACHE=/tmp/reconduit-golangci-cache make check PYTHON=python GOLANGCI_LINT=/path/golangci-lint
-```
+Reconduit currently builds from source; the Python package does not download a
+Go binary. Precompiled GitHub releases are planned, starting with Linux amd64.
+Windows support, optional wordlist enumeration, and fuller HTML parsing are
+planned work. These plans are not available features.
 
-| Make target | Purpose |
-| --- | --- |
-| `build` | Compile the engine into the Python package resource directory |
-| `test`, `test-go`, `test-python` | All unit tests or per language; Go includes race/coverage |
-| `lint`, `lint-go`, `lint-python` | gofmt, vet, golangci-lint, Ruff; no source changes |
-| `integration` | Build and run three local CLI scenarios |
-| `check` | Lint, unit tests, and integration |
-| `clean` | Remove generated engine binaries only |
-| `help` | List targets and tool overrides |
+</details>
 
-Create a demo report offline without a Go binary:
+## License
 
-```bash
-python - <<'PY'
-from unittest.mock import Mock
-from reconduit.core.crtsh_client import CrtshClient
-from reconduit.core.go_bridge import GoBridge
-from reconduit.core.models import HostResult
-from reconduit.pipeline import ReconPipeline
-from reconduit.report.json_report import write_json
-
-ct, engine = Mock(spec=CrtshClient), Mock(spec=GoBridge)
-ct.enumerate.return_value = []
-engine.resolve.return_value = [HostResult("example.test", "", False)]
-result = ReconPipeline(crtsh_client=ct, bridge=engine).scan("example.test", skip_portscan=True)
-write_json(result, "results/demo.json")
-PY
-reconduit report results/demo.json
-reconduit report results/demo.json --format csv -o results/demo.csv
-```
-
-## Continuous integration
-
-[ci.yml](.github/workflows/ci.yml) runs on pushes, pull requests, and manual
-dispatch, using `contents: read` permissions and no persisted checkout credentials.
-
-| Job | Checks |
-| --- | --- |
-| Go, matrix 1.22.x/1.26.x | Build, race tests, gofmt, vet; golangci-lint on Go 1.26.x |
-| Python, matrix 3.11/3.14 | Install, Ruff, unit tests without a Go binary |
-| Integration, Go 1.26.x/Python 3.11 | Wait for both jobs, build, then run local CLI scans |
-
-Jobs use Ubuntu 24.04 and actions pinned to release tags. Setup's Go cache is
-disabled because the engine has no external dependencies or `go.sum`; pip caching
-uses `pyproject.toml`. Local verification includes `make check`, linter configuration
-validation, and actionlint. Check GitHub Actions for actual hosted matrix results;
-local YAML validation alone does not establish that hosted jobs passed.
-
-## Distribution
-
-Build from source and install Python as described above. Installing the Python
-package alone does not download a Go binary.
-
-Planned GitHub Releases will provide precompiled archives per platform, starting
-with Linux amd64, alongside orchestrator source, the license, and SHA-256
-checksums. With a matching precompiled binary, users will not need a Go toolchain:
-
-```bash
-# For an already obtained binary matching your platform; no release is published yet.
-chmod +x /path/reconduit-engine
-export RECONDUIT_ENGINE=/path/reconduit-engine
-reconduit version
-```
-
-This is a distribution plan, not an existing release. Do not publish a wheel
-containing the native engine as a universal `py3-none-any` wheel. Platform wheels
-need appropriate tags and installation tests. Python package metadata includes
-its own copy of the MIT license.
-
-## Roadmap
-
-- Precompiled releases per platform, starting with Linux amd64, with checksums.
-- Windows support and build, packaging, and CI verification.
-- Optional wordlist-based enumeration with scope and request-rate controls.
-- Hostname-based HTTP probing with Host headers and SNI for virtual hosts.
-- Requests-per-second limits independent of concurrency, and a fuller HTML parser.
-
-## Contributing and license
-
-Keep commits focused on their files and purpose, using scopes such as
-`feat(engine): ...`, `feat(orchestrator): ...`, `test: ...`, `ci: ...`, and `docs: ...`.
-Run the relevant checks before submitting changes. Generated binaries, caches,
-build output, and scan results do not belong in source commits.
-
-Licensed under the [MIT License](LICENSE). An identical copy in
-[orchestrator/LICENSE](orchestrator/LICENSE) is included in Python distributions.
+Licensed under the [MIT License](LICENSE). The copy at
+[`orchestrator/LICENSE`](orchestrator/LICENSE) is included in Python
+distributions.

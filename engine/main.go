@@ -68,6 +68,7 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	flags := flag.NewFlagSet(command, flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	var concurrency int
+	var rate int
 	var timeout time.Duration
 	var ports string
 	var insecureTLS bool
@@ -79,10 +80,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		flags.DurationVar(&timeout, "timeout", resolver.DefaultTimeout, "timeout per DNS lookup (e.g. 3s)")
 	case "portscan":
 		flags.IntVar(&concurrency, "concurrency", portscan.DefaultConcurrency, "maximum simultaneous TCP connections")
+		flags.IntVar(&rate, "rate", 0, "maximum TCP connection attempts per second; 0 disables pacing")
 		flags.DurationVar(&timeout, "timeout", portscan.DefaultTimeout, "timeout per TCP connection (e.g. 750ms)")
 		flags.StringVar(&ports, "ports", "", "comma-separated ports; omitted uses common ports")
 	case "httpprobe":
 		flags.IntVar(&concurrency, "concurrency", httpprobe.DefaultConcurrency, "maximum concurrent endpoints")
+		flags.IntVar(&rate, "rate", 0, "maximum HTTP requests per second; 0 disables pacing")
 		flags.DurationVar(&timeout, "timeout", httpprobe.DefaultTimeout, "timeout per protocol attempt (e.g. 3s)")
 		flags.Int64Var(&maxBodyBytes, "max-body-bytes", httpprobe.DefaultMaxBodyBytes, "maximum response body bytes inspected")
 		flags.BoolVar(&insecureTLS, "insecure-tls", false, "explicitly disable TLS certificate verification")
@@ -104,6 +107,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	if concurrency <= 0 || timeout <= 0 {
 		return fail(stderr, 2, errors.New("concurrency/workers and timeout must be positive"))
+	}
+	if rate < 0 || rate > httpprobe.MaxRate {
+		return fail(stderr, 2, fmt.Errorf("rate must be between 0 and %d", httpprobe.MaxRate))
 	}
 	if command == "httpprobe" && maxBodyBytes <= 0 {
 		return fail(stderr, 2, errors.New("max-body-bytes must be positive"))
@@ -137,13 +143,13 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 				return fail(stderr, 2, fmt.Errorf("invalid IP address %q", ip))
 			}
 		}
-		s, newErr := portscan.New(portscan.Config{Concurrency: concurrency, Timeout: timeout})
+		s, newErr := portscan.New(portscan.Config{Concurrency: concurrency, Timeout: timeout, Rate: rate})
 		if newErr != nil {
 			return fail(stderr, 2, newErr)
 		}
 		results, err = s.Scan(ctx, ips, portList)
 	case "httpprobe":
-		endpoints, inputErr := readArray[internal.PortResult](stdin)
+		endpoints, inputErr := readArray[internal.ProbeEndpoint](stdin)
 		if inputErr != nil {
 			return fail(stderr, 2, inputErr)
 		}
@@ -151,8 +157,11 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			if !validIP(endpoint.IP) || endpoint.Port < 1 || endpoint.Port > 65535 {
 				return fail(stderr, 2, fmt.Errorf("invalid endpoint %q:%d", endpoint.IP, endpoint.Port))
 			}
+			if endpoint.Domain != "" && !httpprobe.ValidDomain(endpoint.Domain) {
+				return fail(stderr, 2, fmt.Errorf("invalid domain %q", endpoint.Domain))
+			}
 		}
-		p, newErr := httpprobe.New(httpprobe.Config{Concurrency: concurrency, Timeout: timeout, MaxBodyBytes: maxBodyBytes, InsecureTLS: insecureTLS})
+		p, newErr := httpprobe.New(httpprobe.Config{Concurrency: concurrency, Timeout: timeout, MaxBodyBytes: maxBodyBytes, Rate: rate, InsecureTLS: insecureTLS})
 		if newErr != nil {
 			return fail(stderr, 2, newErr)
 		}

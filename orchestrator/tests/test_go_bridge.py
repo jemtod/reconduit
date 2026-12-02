@@ -17,7 +17,7 @@ from reconduit.core.go_bridge import (
     GoBridge,
     GoBridgeError,
 )
-from reconduit.core.models import HostResult, HttpResult, PortResult
+from reconduit.core.models import HostResult, HttpResult, PortResult, ProbeEndpoint
 
 
 @pytest.fixture(autouse=True)
@@ -61,20 +61,40 @@ def test_resolve_serialization_and_flags(bridge, runner, binary):
 
 
 def test_portscan_serialization_and_flags(bridge, runner, binary):
-    data = [{"ip": "192.0.2.1", "port": 443, "open": True}]
+    data = [{"ip": "192.0.2.1", "port": 443, "open": True, "status": "open", "latency_ms": 3}]
     runner.return_value.stdout = json.dumps(data)
-    assert bridge.portscan(["192.0.2.1"], ports=[80, 443], concurrency=5) == [PortResult(**data[0])]
+    assert bridge.portscan(["192.0.2.1"], ports=[80, 443], concurrency=5, rate=12) == [
+        PortResult(**data[0])
+    ]
     args, kwargs = runner.call_args
-    assert args[0] == [str(binary), "portscan", "--concurrency", "5", "--ports", "80,443"]
+    assert args[0] == [
+        str(binary),
+        "portscan",
+        "--concurrency",
+        "5",
+        "--rate",
+        "12",
+        "--ports",
+        "80,443",
+    ]
     assert json.loads(kwargs["input"]) == ["192.0.2.1"]
 
 
 def test_httpprobe_serialization_and_flags(bridge, runner, binary):
-    data = [{"url": "https://192.0.2.1:443", "status_code": 200, "title": "", "server_header": ""}]
+    data = [
+        {
+            "ip": "192.0.2.1",
+            "domain": "www.example.test",
+            "url": "https://www.example.test:443",
+            "status_code": 200,
+            "title": "",
+            "server_header": "",
+        }
+    ]
     runner.return_value.stdout = json.dumps(data)
-    endpoint = PortResult("192.0.2.1", 443, True)
+    endpoint = ProbeEndpoint("192.0.2.1", 443, "www.example.test")
     assert bridge.httpprobe(
-        [endpoint], concurrency=3, timeout=0.5, max_body_bytes=4096, insecure_tls=True
+        [endpoint], concurrency=3, timeout=0.5, rate=12, max_body_bytes=4096, insecure_tls=True
     ) == [HttpResult(**data[0])]
     args, kwargs = runner.call_args
     assert args[0] == [
@@ -84,6 +104,8 @@ def test_httpprobe_serialization_and_flags(bridge, runner, binary):
         "3",
         "--timeout",
         "500000000ns",
+        "--rate",
+        "12",
         "--max-body-bytes",
         "4096",
         "--insecure-tls",
@@ -116,8 +138,8 @@ def test_bad_json_or_shape_is_protocol_error(bridge, runner, stdout):
         ("resolve", '[{"domain":"x.test","ip":"","resolved":"false"}]'),
         ("resolve", '[{"domain":"x.test","ip":"","resolved":false,"extra":1}]'),
         ("resolve", '[{"domain":"x.test"}]'),
-        ("portscan", '[{"ip":"192.0.2.1","port":true,"open":true}]'),
-        ("portscan", '[{"ip":"192.0.2.1","port":80}]'),
+        ("portscan", '[{"ip":"192.0.2.1","port":true,"open":true,"status":"open","latency_ms":1}]'),
+        ("portscan", '[{"ip":"192.0.2.1","port":80,"open":false,"status":"refused"}]'),
         ("httpprobe", '[{"url":"x","status_code":200,"title":null,"server_header":""}]'),
     ],
 )

@@ -24,6 +24,7 @@ const (
 	DefaultConcurrency        = 10
 	DefaultTimeout            = 3 * time.Second
 	DefaultMaxBodyBytes int64 = 1 << 20
+	MaxRate                   = 1_000_000
 )
 
 var titlePattern = regexp.MustCompile(`(?is)<title(?:\s[^>]*)?>(.*?)</title\s*>`)
@@ -35,6 +36,7 @@ type Config struct {
 	Concurrency  int
 	Timeout      time.Duration
 	MaxBodyBytes int64
+	Rate         int
 	InsecureTLS  bool
 }
 
@@ -43,8 +45,11 @@ type Prober struct {
 }
 
 func New(config Config) (*Prober, error) {
-	if config.Concurrency < 0 || config.Timeout < 0 || config.MaxBodyBytes < 0 {
-		return nil, fmt.Errorf("httpprobe: concurrency, timeout and body limit must not be negative")
+	if config.Concurrency < 0 || config.Timeout < 0 || config.MaxBodyBytes < 0 || config.Rate < 0 {
+		return nil, fmt.Errorf("httpprobe: concurrency, timeout, body limit and rate must not be negative")
+	}
+	if config.Rate > MaxRate {
+		return nil, fmt.Errorf("httpprobe: rate must not exceed %d requests per second", MaxRate)
 	}
 	if config.Concurrency == 0 {
 		config.Concurrency = DefaultConcurrency
@@ -58,16 +63,16 @@ func New(config Config) (*Prober, error) {
 	return &Prober{config: config}, nil
 }
 
-// Probe accepts endpoints already filtered to open ports by the caller. The
-// Open field is ignored so JSON objects containing only ip and port also work.
+// Probe accepts endpoints already filtered to open ports by the caller. A
+// domain sets the HTTP Host and TLS SNI while dialing the supplied IP directly.
 // HTTPS is tried first, then HTTP on protocol/connection failure. Certificate
-// verification failures and timeouts never downgrade to HTTP. Each endpoint yields at most
-// one result. Failed endpoints are omitted; parent cancellation aborts the stage.
-func (p *Prober) Probe(ctx context.Context, endpoints []internal.PortResult) ([]internal.HttpResult, error) {
+// verification failures and timeouts never downgrade to HTTP. Each endpoint
+// yields at most one result. Failed endpoints are omitted.
+func (p *Prober) Probe(ctx context.Context, endpoints []internal.ProbeEndpoint) ([]internal.HttpResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("httpprobe: %w", err)
 	}
-	unique := make([]internal.PortResult, 0, len(endpoints))
+	unique := make([]internal.ProbeEndpoint, 0, len(endpoints))
 	seen := make(map[string]bool, len(endpoints))
 	for _, endpoint := range endpoints {
 		ip := net.ParseIP(endpoint.IP)
@@ -75,32 +80,19 @@ func (p *Prober) Probe(ctx context.Context, endpoints []internal.PortResult) ([]
 			return nil, fmt.Errorf("httpprobe: invalid endpoint %q:%d", endpoint.IP, endpoint.Port)
 		}
 		endpoint.IP = ip.String()
-		key := net.JoinHostPort(endpoint.IP, strconv.Itoa(endpoint.Port))
+		if endpoint.Domain != "" && !ValidDomain(endpoint.Domain) {
+			return nil, fmt.Errorf("httpprobe: invalid domain %q", endpoint.Domain)
+		}
+		endpoint.Domain = strings.ToLower(endpoint.Domain)
+		key := endpoint.Domain + "\x00" + net.JoinHostPort(endpoint.IP, strconv.Itoa(endpoint.Port))
 		if !seen[key] {
 			seen[key] = true
 			unique = append(unique, endpoint)
 		}
 	}
-	// Never inherit proxy environment variables: requests must reach the supplied
-	// IP. Redirects are returned as-is to avoid leaving the caller's scope.
-	transport := &http.Transport{
-		Proxy:       nil,
-		DialContext: (&net.Dialer{}).DialContext,
-		TLSClientConfig: &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			// Explicit opt-in is required; verification is enabled by default.
-			InsecureSkipVerify: p.config.InsecureTLS, // #nosec G402
-		},
-		DisableKeepAlives:      true,
-		MaxResponseHeaderBytes: 64 << 10,
-	}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{
-		Transport:     transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
 	groups := make([]*internal.HttpResult, len(unique))
 	semaphore := make(chan struct{}, p.config.Concurrency)
+	pacer := internal.NewPacer(p.config.Rate)
 	var wg sync.WaitGroup
 probe:
 	for i := range unique {
@@ -113,12 +105,38 @@ probe:
 		go func(index int) {
 			defer wg.Done()
 			defer func() { <-semaphore }()
-			address := net.JoinHostPort(unique[index].IP, strconv.Itoa(unique[index].Port))
+			endpoint := unique[index]
+			address := net.JoinHostPort(endpoint.IP, strconv.Itoa(endpoint.Port))
+			transport := &http.Transport{
+				Proxy: nil,
+				DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, network, address)
+				},
+				TLSClientConfig: &tls.Config{
+					MinVersion: tls.VersionTLS12,
+					ServerName: endpoint.Domain,
+					// Explicit opt-in is required; verification is enabled by default.
+					InsecureSkipVerify: p.config.InsecureTLS, // #nosec G402
+				},
+				DisableKeepAlives:      true,
+				MaxResponseHeaderBytes: 64 << 10,
+			}
+			defer transport.CloseIdleConnections()
+			client := &http.Client{
+				Transport:     transport,
+				CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+			}
+			host := endpoint.Domain
+			if host == "" {
+				host = endpoint.IP
+			}
+			url := ""
 			for _, scheme := range []string{"https", "http"} {
 				if ctx.Err() != nil {
 					return
 				}
-				result, err := p.request(ctx, client, scheme+"://"+address)
+				url = scheme + "://" + net.JoinHostPort(host, strconv.Itoa(endpoint.Port))
+				result, err := p.request(ctx, client, url, endpoint, pacer)
 				if err == nil {
 					groups[index] = result
 					return
@@ -149,7 +167,12 @@ probe:
 	return results, nil
 }
 
-func (p *Prober) request(ctx context.Context, client *http.Client, url string) (*internal.HttpResult, error) {
+func (p *Prober) request(
+	ctx context.Context, client *http.Client, url string, endpoint internal.ProbeEndpoint, pacer *internal.Pacer,
+) (*internal.HttpResult, error) {
+	if err := pacer.Wait(ctx); err != nil {
+		return nil, err
+	}
 	attempt, cancel := context.WithTimeout(ctx, p.config.Timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(attempt, http.MethodGet, url, nil)
@@ -162,7 +185,10 @@ func (p *Prober) request(ctx context.Context, client *http.Client, url string) (
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	result := &internal.HttpResult{URL: url, StatusCode: resp.StatusCode, ServerHeader: resp.Header.Get("Server")}
+	result := &internal.HttpResult{
+		IP: endpoint.IP, Domain: endpoint.Domain, URL: url,
+		StatusCode: resp.StatusCode, ServerHeader: resp.Header.Get("Server"),
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, p.config.MaxBodyBytes))
 	if err == nil {
 		contentType := strings.ToLower(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]))
@@ -172,6 +198,27 @@ func (p *Prober) request(ctx context.Context, client *http.Client, url string) (
 	}
 	// A response remains useful even when its body is truncated or times out.
 	return result, nil
+}
+
+// ValidDomain reports whether the value is a plain DNS hostname suitable for
+// an HTTP Host header and TLS ServerName.
+func ValidDomain(domain string) bool {
+	if len(domain) == 0 || len(domain) > 253 || net.ParseIP(domain) != nil ||
+		strings.ContainsAny(domain, ":/@\\[]%") {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, char := range label {
+			if !((char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') ||
+				(char >= '0' && char <= '9') || char == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // extractTitle is a bounded best-effort extractor, not a full HTML parser.

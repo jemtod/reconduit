@@ -151,7 +151,7 @@ def test_http_error_keeps_retry_after_and_closes_response(opener):
     error = HTTPError("https://crt.sh/", 429, "Too Many Requests", headers, body)
     opener.open.side_effect = error
     with pytest.raises(CrtshHTTPError, match="429") as info:
-        CrtshClient(opener=opener).enumerate("example.test")
+        CrtshClient(opener=opener, max_retries=0).enumerate("example.test")
     assert info.value.status_code == 429
     assert info.value.retry_after == "60"
     assert info.value.__cause__ is error
@@ -164,7 +164,7 @@ def test_non_200_response_is_not_empty_success(opener, status):
     response = Response(b"[]", status)
     opener.open.return_value = response
     with pytest.raises(CrtshHTTPError) as info:
-        CrtshClient(opener=opener).enumerate("example.test")
+        CrtshClient(opener=opener, max_retries=0).enumerate("example.test")
     assert info.value.status_code == status
     assert response.closed
     opener.open.assert_called_once()
@@ -182,7 +182,7 @@ def test_non_200_response_is_not_empty_success(opener, status):
 def test_request_errors_are_wrapped_without_retry(opener, error):
     opener.open.side_effect = error
     with pytest.raises(CrtshRequestError) as info:
-        CrtshClient(opener=opener).enumerate("example.test")
+        CrtshClient(opener=opener, max_retries=0).enumerate("example.test")
     assert info.value.__cause__ is error
     opener.open.assert_called_once()
 
@@ -192,8 +192,101 @@ def test_body_read_error_closes_response(opener):
     response.read = Mock(side_effect=IncompleteRead(b"partial", 10))
     opener.open.return_value = response
     with pytest.raises(CrtshRequestError):
-        CrtshClient(opener=opener).enumerate("example.test")
+        CrtshClient(opener=opener, max_retries=0).enumerate("example.test")
     assert response.closed
+
+
+def test_retries_rate_limit_and_obeys_retry_after(opener):
+    headers = Message()
+    headers["Retry-After"] = "2"
+    error_body = io.BytesIO(b"rate limited")
+    error = HTTPError("https://crt.sh/", 429, "Too Many Requests", headers, error_body)
+    response = respond(opener, [{"name_value": "www.example.test"}])
+    opener.open.side_effect = [error, response]
+    delays = []
+
+    result = CrtshClient(opener=opener, sleeper=delays.append).enumerate("example.test")
+
+    assert result == [Subdomain("www.example.test")]
+    assert delays == [2.0]
+    assert opener.open.call_count == 2
+    assert error_body.closed and response.closed
+
+
+def test_retries_server_error_and_obeys_response_retry_after(opener):
+    temporary = Response(b"maintenance", 503)
+    temporary.headers["Retry-After"] = "0"
+    response = respond(opener, [])
+    opener.open.side_effect = [temporary, response]
+    delays = []
+
+    result = CrtshClient(opener=opener, sleeper=delays.append).enumerate("example.test")
+
+    assert result == []
+    assert delays == [0.0]
+    assert opener.open.call_count == 2
+    assert temporary.closed and response.closed
+
+
+def test_retries_transient_network_errors_with_bounded_backoff(opener):
+    response = respond(opener, [])
+    opener.open.side_effect = [URLError("temporary DNS failure"), OSError("reset"), response]
+    delays = []
+
+    result = CrtshClient(opener=opener, sleeper=delays.append).enumerate("example.test")
+
+    assert result == []
+    assert delays == [0.5, 1.0]
+    assert opener.open.call_count == 3
+
+
+def test_retry_constructs_a_fresh_https_request_each_time(opener):
+    temporary = Response(b"maintenance", 503)
+    response = respond(opener, [])
+    opener.open.side_effect = [temporary, response]
+    delays = []
+
+    CrtshClient(opener=opener, sleeper=delays.append).enumerate("example.test")
+
+    requests = [call.args[0] for call in opener.open.call_args_list]
+    assert len(requests) == 2 and requests[0] is not requests[1]
+    assert all(request.full_url.startswith("https://crt.sh/") for request in requests)
+    assert delays == [0.5]
+
+
+def test_retry_after_larger_than_wait_bound_is_not_retried(opener):
+    headers = Message()
+    headers["Retry-After"] = "11"
+    body = io.BytesIO(b"rate limited")
+    error = HTTPError("https://crt.sh/", 429, "Too Many Requests", headers, body)
+    opener.open.side_effect = error
+    delays = []
+
+    with pytest.raises(CrtshHTTPError) as info:
+        CrtshClient(opener=opener, sleeper=delays.append, max_retry_wait=10).enumerate(
+            "example.test"
+        )
+
+    assert info.value.status_code == 429
+    assert opener.open.call_count == 1
+    assert delays == []
+    assert body.closed
+
+
+def test_retry_after_http_date_is_parsed(opener):
+    headers = Message()
+    headers["Retry-After"] = "Thu, 01 Jan 1970 00:00:00 GMT"
+    body = io.BytesIO(b"rate limited")
+    error = HTTPError("https://crt.sh/", 429, "Too Many Requests", headers, body)
+    response = respond(opener, [])
+    opener.open.side_effect = [error, response]
+    delays = []
+
+    result = CrtshClient(opener=opener, sleeper=delays.append).enumerate("example.test")
+
+    assert result == []
+    assert delays == [0.0]
+    assert opener.open.call_count == 2
 
 
 def test_default_opener_disables_redirects(monkeypatch, opener):
@@ -244,6 +337,13 @@ def test_bad_target_never_requests(opener, domain):
         {"timeout": 10**1000},
         {"max_response_bytes": 0},
         {"max_response_bytes": True},
+        {"max_retries": -1},
+        {"max_retries": 6},
+        {"max_retries": True},
+        {"max_retries": 1.5},
+        {"retry_backoff": float("nan")},
+        {"max_retry_wait": 0},
+        {"sleeper": 1},
     ],
 )
 def test_invalid_client_configuration(options):

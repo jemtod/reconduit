@@ -95,4 +95,4 @@ def test_ct_failure_stops_scan_and_does_not_write_success(local_runtime, tmp_pat
     assert "503" in scan.stderr and "Traceback" not in scan.stderr
     assert scan.stdout == "" and not destination.exists()
     assert local.plain.connections == local.tls.connections == 0
-    assert len(local.proxy.queries) == 1
+    assert len(local.proxy.queries) == 3

@@ -11,7 +11,8 @@ from ipaddress import ip_address
 from pathlib import Path
 from typing import TypeVar
 
-from reconduit.core.models import HostResult, HttpResult, PortResult
+from reconduit.core.crtsh_client import normalize_domain
+from reconduit.core.models import HostResult, HttpResult, PortResult, ProbeEndpoint
 
 MAX_INPUT_BYTES = 16 << 20
 DEFAULT_PROCESS_TIMEOUT = 300.0
@@ -173,13 +174,20 @@ class GoBridge:
         return result.stdout
 
     @staticmethod
-    def _flags(concurrency: int | None, timeout: float | None) -> list[str]:
+    def _flags(
+        concurrency: int | None, timeout: float | None, rate: int | None = None
+    ) -> list[str]:
         flags: list[str] = []
         if concurrency is not None:
             _positive_int(concurrency, "concurrency")
             flags.extend(["--concurrency", str(concurrency)])
         if timeout is not None:
             flags.extend(["--timeout", _duration(timeout)])
+        if rate is not None:
+            _positive_int(rate, "rate")
+            if rate > 1_000_000:
+                raise ValueError("rate tidak boleh melebihi 1000000 operasi per detik")
+            flags.extend(["--rate", str(rate)])
         return flags
 
     def _scan(
@@ -220,11 +228,12 @@ class GoBridge:
         ports: Sequence[int] | None = None,
         concurrency: int | None = None,
         timeout: float | None = None,
+        rate: int | None = None,
     ) -> list[PortResult]:
         addresses = _strings(ips, "ips")
         for address in addresses:
             _validate_ip(address)
-        flags = self._flags(concurrency, timeout)
+        flags = self._flags(concurrency, timeout, rate)
         if ports is not None:
             if isinstance(ports, (str, bytes)) or not isinstance(ports, Sequence):
                 raise TypeError("ports harus berupa sequence integer")
@@ -238,25 +247,37 @@ class GoBridge:
 
     def httpprobe(
         self,
-        endpoints: Sequence[PortResult],
+        endpoints: Sequence[ProbeEndpoint | PortResult],
         *,
         concurrency: int | None = None,
         timeout: float | None = None,
+        rate: int | None = None,
         max_body_bytes: int | None = None,
         insecure_tls: bool = False,
     ) -> list[HttpResult]:
         if isinstance(endpoints, (str, bytes)) or not isinstance(endpoints, Sequence):
             raise TypeError("endpoints harus berupa sequence PortResult")
-        payload = []
+        payload: list[dict[str, str | int]] = []
         for endpoint in endpoints:
-            if not isinstance(endpoint, PortResult):
-                raise TypeError("setiap endpoint harus berupa PortResult")
+            if not isinstance(endpoint, (ProbeEndpoint, PortResult)):
+                raise TypeError("setiap endpoint harus berupa ProbeEndpoint atau PortResult")
             _validate_ip(endpoint.ip)
             _positive_int(endpoint.port, "port")
             if endpoint.port > 65535:
                 raise ValueError("port harus berada dalam rentang 1..65535")
-            payload.append(endpoint.to_dict())
-        flags = self._flags(concurrency, timeout)
+            if (
+                isinstance(endpoint, ProbeEndpoint)
+                and endpoint.domain
+                and normalize_domain(endpoint.domain) != endpoint.domain
+            ):
+                raise ValueError("domain probe harus berupa hostname DNS ternormalisasi")
+            probe_endpoint = (
+                endpoint
+                if isinstance(endpoint, ProbeEndpoint)
+                else ProbeEndpoint(endpoint.ip, endpoint.port)
+            )
+            payload.append(probe_endpoint.to_dict())
+        flags = self._flags(concurrency, timeout, rate)
         if max_body_bytes is not None:
             _positive_int(max_body_bytes, "max_body_bytes")
             flags.extend(["--max-body-bytes", str(max_body_bytes)])

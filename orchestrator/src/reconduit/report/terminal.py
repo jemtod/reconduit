@@ -34,6 +34,7 @@ def print_summary(
     table.add_column("Domain", overflow="fold")
     table.add_column("Endpoint", no_wrap=True)
     table.add_column("TCP", no_wrap=True)
+    table.add_column("ms", no_wrap=True, justify="right")
     table.add_column("HTTP", no_wrap=True)
     table.add_column("Judul", max_width=40, overflow="ellipsis")
     table.add_column("Server", max_width=24, overflow="fold")
@@ -44,7 +45,15 @@ def print_summary(
         endpoint = f"{row['ip']}:{row['port']}" if row["port"] else row["ip"]
         if not row["resolved"]:
             endpoint = "tidak resolve"
-        tcp = ("buka" if row["open"] else "tutup") if type(row["open"]) is bool else "-"
+        labels = {
+            "open": "buka",
+            "refused": "ditolak",
+            "timeout": "timeout",
+            "unreachable": "tak terjangkau",
+            "error": "error",
+            "unknown": "tidak diketahui",
+        }
+        tcp = labels.get(str(row["status"]), "-") if row["status"] else "-"
         web = f"{str(row['url']).split(':', 1)[0]} {row['status_code']}" if row["url"] else "-"
         table.add_row(
             *(
@@ -53,6 +62,7 @@ def print_summary(
                     row["domain"],
                     endpoint or "-",
                     tcp,
+                    str(row["latency_ms"]) if type(row["latency_ms"]) is int else "-",
                     web,
                     row["title"] or "-",
                     row["server_header"] or "-",

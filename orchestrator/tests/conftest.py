@@ -35,6 +35,7 @@ def scan_result():
         finished_at="2026-01-01T00:00:01+00:00",
         requested_ports=(80, 22, 443),
         concurrency=2,
+        rate=10,
         skip_portscan=False,
         insecure_tls=False,
     )

@@ -6,12 +6,9 @@ import (
 	"errors"
 	"io"
 	"net"
-	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"reconduit/engine/internal"
 )
 
 func newScanner(t *testing.T, config Config) *Scanner {
@@ -50,9 +47,10 @@ func TestScanLocalTCP(t *testing.T) {
 	openPort := listener.Addr().(*net.TCPAddr).Port
 	s := newScanner(t, Config{})
 	got, err := s.Scan(context.Background(), []string{"127.0.0.1", "127.0.0.1"}, []int{openPort, closedPort, openPort})
-	want := []internal.PortResult{{IP: "127.0.0.1", Port: openPort, Open: true}, {IP: "127.0.0.1", Port: closedPort}}
-	if err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("got %+v, err = %v; want %+v", got, err, want)
+	if err != nil || len(got) != 2 || got[0].IP != "127.0.0.1" || got[0].Port != openPort ||
+		!got[0].Open || got[0].Status != "open" || got[0].LatencyMS < 0 || got[1].Port != closedPort ||
+		got[1].Open || got[1].Status != "refused" || got[1].LatencyMS < 0 {
+		t.Fatalf("got %+v, err = %v", got, err)
 	}
 	if err := listener.(*net.TCPListener).SetDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
@@ -105,7 +103,7 @@ func TestScanDefaultsAndEmpty(t *testing.T) {
 		t.Fatalf("default ports: got %+v, err = %v", got, err)
 	}
 	for i, port := range DefaultPorts() {
-		if got[i] != (internal.PortResult{IP: "::1", Port: port}) {
+		if got[i].IP != "::1" || got[i].Port != port || got[i].Open || got[i].Status != "error" {
 			t.Fatalf("result order: %+v", got)
 		}
 	}
@@ -130,7 +128,7 @@ func TestScanTimeoutAndCancellation(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		got, err := s.Scan(ctx, []string{"127.0.0.1"}, []int{80})
-		if err != nil || len(got) != 1 || got[0].Open {
+		if err != nil || len(got) != 1 || got[0].Open || got[0].Status != "timeout" {
 			t.Fatalf("got %+v, err = %v", got, err)
 		}
 	})

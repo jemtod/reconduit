@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from reconduit.core.crtsh_client import CrtshClient, in_scope, normalize_domain
 from reconduit.core.go_bridge import EngineProtocolError, GoBridge
-from reconduit.core.models import HostResult, HttpResult, PortResult, Subdomain
+from reconduit.core.models import HostResult, HttpResult, PortResult, ProbeEndpoint, Subdomain
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,6 +23,7 @@ class ScanResult:
     finished_at: str
     requested_ports: tuple[int, ...] | None
     concurrency: int | None
+    rate: int | None
     skip_portscan: bool
     insecure_tls: bool
 
@@ -41,14 +42,25 @@ class ScanResult:
         """Hubungkan IP bersama ke setiap domain, tanpa scan IP yang sama dua kali."""
         hosts: dict[str, list[str]] = defaultdict(list)
         ports: dict[str, list[PortResult]] = defaultdict(list)
-        http: dict[tuple[str, int], list[dict[str, object]]] = defaultdict(list)
+        http: dict[tuple[str, str, int], list[dict[str, object]]] = defaultdict(list)
+        legacy_http: dict[tuple[str, int], list[dict[str, object]]] = defaultdict(list)
         for host in self.hosts:
             if host.resolved and host.ip not in hosts[host.domain]:
                 hosts[host.domain].append(host.ip)
         for result in self.ports:
             ports[result.ip].append(result)
         for result in self.http:
-            http[_http_endpoint(result)].append(result.to_dict())
+            endpoint = _http_endpoint(result)
+            service = {
+                "url": result.url,
+                "status_code": result.status_code,
+                "title": result.title,
+                "server_header": result.server_header,
+            }
+            if result.domain:
+                http[(result.domain, *endpoint)].append(service)
+            else:
+                legacy_http[endpoint].append(service)
         return [
             {
                 "domain": subdomain.domain,
@@ -57,7 +69,12 @@ class ScanResult:
                     {
                         "ip": ip,
                         "ports": [
-                            {"port": p.port, "open": p.open, "http": http[(ip, p.port)]}
+                            {
+                                "port": p.port,
+                                "open": p.open,
+                                "http": http[(subdomain.domain, ip, p.port)]
+                                + legacy_http[(ip, p.port)],
+                            }
                             for p in ports[ip]
                         ],
                     }
@@ -69,13 +86,14 @@ class ScanResult:
 
     def to_dict(self) -> dict[str, object]:
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "domain": self.domain,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "options": {
                 "ports": list(self.requested_ports) if self.requested_ports is not None else None,
                 "concurrency": self.concurrency,
+                "rate": self.rate,
                 "skip_portscan": self.skip_portscan,
                 "insecure_tls": self.insecure_tls,
             },
@@ -98,7 +116,17 @@ def _http_endpoint(result: HttpResult) -> tuple[str, int]:
         ):
             raise ValueError("URL bukan endpoint HTTP/HTTPS")
         port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
-        ip = str(IPv4Address(parsed.hostname))
+        hostname = parsed.hostname.lower()
+        if result.domain:
+            domain = normalize_domain(result.domain)
+            if domain != result.domain or hostname != domain:
+                raise ValueError("hostname URL berbeda dari domain hasil")
+            ip = str(IPv4Address(result.ip))
+        else:
+            url_ip = str(IPv4Address(hostname))
+            ip = str(IPv4Address(result.ip or hostname))
+            if ip != url_ip:
+                raise ValueError("IP URL berbeda dari IP hasil")
         if not 1 <= port <= 65535:
             raise ValueError("port URL tidak valid")
     except ValueError as exc:
@@ -129,6 +157,15 @@ def _validate_options(
     return result
 
 
+def _validate_rate(rate: int | None) -> int | None:
+    if rate is not None:
+        if type(rate) is not int:
+            raise TypeError("rate harus berupa integer")
+        if not 1 <= rate <= 1_000_000:
+            raise ValueError("rate harus berada dalam rentang 1..1000000 operasi per detik")
+    return rate
+
+
 class ReconPipeline:
     def __init__(
         self, *, crtsh_client: CrtshClient | None = None, bridge: GoBridge | None = None
@@ -142,12 +179,14 @@ class ReconPipeline:
         *,
         ports: Sequence[int] | None = None,
         concurrency: int | None = None,
+        rate: int | None = None,
         skip_portscan: bool = False,
         insecure_tls: bool = False,
         progress: Callable[[str], None] | None = None,
     ) -> ScanResult:
         target = normalize_domain(domain)
         requested_ports = _validate_options(ports, concurrency, skip_portscan, insecure_tls)
+        rate = _validate_rate(rate)
         if progress is not None and not callable(progress):
             raise TypeError("progress harus callable atau None")
         started_at = datetime.now(UTC).isoformat()
@@ -181,13 +220,19 @@ class ReconPipeline:
         if {h.domain for h in hosts} != names:
             raise EngineProtocolError("Hasil resolver tidak mencakup seluruh domain kandidat")
         ips = list(dict.fromkeys(host.ip for host in hosts if host.resolved))
+        domains_by_ip: dict[str, list[str]] = defaultdict(list)
+        for host in hosts:
+            if host.resolved and host.domain not in domains_by_ip[host.ip]:
+                domains_by_ip[host.ip].append(host.domain)
         port_results: tuple[PortResult, ...] = ()
         http_results: tuple[HttpResult, ...] = ()
         if not skip_portscan and ips:
             notify("portscan")
             port_results = tuple(
                 dict.fromkeys(
-                    self.bridge.portscan(ips, ports=requested_ports, concurrency=concurrency)
+                    self.bridge.portscan(
+                        ips, ports=requested_ports, concurrency=concurrency, rate=rate
+                    )
                 )
             )
             for result in port_results:
@@ -200,18 +245,33 @@ class ReconPipeline:
             opened = [result for result in port_results if result.open]
             if opened:
                 notify("httpprobe")
+                probe_endpoints = [
+                    ProbeEndpoint(ip=result.ip, port=result.port, domain=domain)
+                    for result in opened
+                    for domain in domains_by_ip[result.ip]
+                ]
                 http_results = tuple(
                     dict.fromkeys(
                         self.bridge.httpprobe(
-                            opened, concurrency=concurrency, insecure_tls=insecure_tls
+                            probe_endpoints,
+                            concurrency=concurrency,
+                            rate=rate,
+                            insecure_tls=insecure_tls,
                         )
                     )
                 )
                 allowed = {(result.ip, result.port) for result in opened}
-                if any(_http_endpoint(result) not in allowed for result in http_results):
-                    raise EngineProtocolError(
-                        "Httpprobe mengembalikan URL di luar endpoint terbuka"
-                    )
+                domain_ips = {(host.domain, host.ip) for host in hosts if host.resolved}
+                for result in http_results:
+                    endpoint = _http_endpoint(result)
+                    if endpoint not in allowed:
+                        raise EngineProtocolError(
+                            "Httpprobe mengembalikan endpoint yang tidak terbuka"
+                        )
+                    if result.domain and (result.domain, endpoint[0]) not in domain_ips:
+                        raise EngineProtocolError(
+                            "Httpprobe mengembalikan domain/IP di luar hasil DNS"
+                        )
         return ScanResult(
             domain=target,
             subdomains=tuple(Subdomain(name) for name in domains),
@@ -222,6 +282,7 @@ class ReconPipeline:
             finished_at=datetime.now(UTC).isoformat(),
             requested_ports=requested_ports,
             concurrency=concurrency,
+            rate=rate,
             skip_portscan=skip_portscan,
             insecure_tls=insecure_tls,
         )

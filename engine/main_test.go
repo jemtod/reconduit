@@ -144,10 +144,11 @@ func TestRunLocalPipeline(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &ports); err != nil {
 		t.Fatalf("portscan: %v; stderr=%s", err, stderr)
 	}
-	if code != 0 || stderr != "" || len(ports) != 1 || ports[0] != (internal.PortResult{IP: host, Port: port, Open: true}) {
+	if code != 0 || stderr != "" || len(ports) != 1 || ports[0].IP != host || ports[0].Port != port ||
+		!ports[0].Open || ports[0].Status != "open" || ports[0].LatencyMS < 0 {
 		t.Fatalf("portscan: code=%d results=%+v stderr=%q", code, ports, stderr)
 	}
-	endpoints, err := json.Marshal(ports)
+	endpoints, err := json.Marshal([]internal.ProbeEndpoint{{IP: host, Port: port}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +158,7 @@ func TestRunLocalPipeline(t *testing.T) {
 		if err := json.Unmarshal([]byte(stdout), &results); err != nil {
 			t.Fatalf("httpprobe: %v; stderr=%s", err, stderr)
 		}
-		want := internal.HttpResult{URL: server.URL, StatusCode: 200, Title: "Reconduit & localhost", ServerHeader: "local-fixture"}
+		want := internal.HttpResult{IP: host, URL: server.URL, StatusCode: 200, Title: "Reconduit & localhost", ServerHeader: "local-fixture"}
 		if code != 0 || stderr != "" || len(results) != 1 || results[0] != want {
 			t.Fatalf("httpprobe: code=%d results=%+v stderr=%q", code, results, stderr)
 		}

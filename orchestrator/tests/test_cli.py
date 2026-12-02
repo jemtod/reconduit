@@ -38,7 +38,14 @@ def dependencies(monkeypatch, scan_result):
 
 
 @pytest.mark.parametrize(
-    "args", [["--help"], ["scan", "--help"], ["report", "--help"], ["version", "--help"]]
+    "args",
+    [
+        ["--help"],
+        ["scan", "--help"],
+        ["report", "--help"],
+        ["diff", "--help"],
+        ["version", "--help"],
+    ],
 )
 def test_help_never_scans(args, dependencies):
     pipeline, factory, _, bridge_factory = dependencies
@@ -64,6 +71,8 @@ def test_scan_writes_json_and_forwards_options(tmp_path, dependencies, scan_resu
             "80,22,443",
             "--concurrency",
             "2",
+            "--rate",
+            "25",
             "--insecure-tls",
             "--process-timeout",
             "60",
@@ -76,6 +85,7 @@ def test_scan_writes_json_and_forwards_options(tmp_path, dependencies, scan_resu
     kwargs = pipeline.scan.call_args.kwargs
     assert pipeline.scan.call_args.args == ("example.test",)
     assert kwargs["ports"] == [80, 22, 443] and kwargs["concurrency"] == 2
+    assert kwargs["rate"] == 25
     assert kwargs["insecure_tls"] is True
     assert callable(kwargs["progress"])
     bridge_factory.assert_called_once_with(None, process_timeout=60.0)
@@ -85,6 +95,7 @@ def test_scan_default_destination_and_csv_inference(tmp_path, dependencies, monk
     monkeypatch.chdir(tmp_path)
     result = runner.invoke(cli.app, ["scan", "example.test"])
     assert result.exit_code == 0, result.output
+    assert dependencies[0].scan.call_args.kwargs["rate"] == 10
     assert load_json("results/example.test.json").domain == "example.test"
     destination = tmp_path / "hasil.csv"
     result = runner.invoke(cli.app, ["scan", "example.test", "-o", str(destination)])
@@ -182,6 +193,22 @@ def test_report_conversion_is_offline(tmp_path, dependencies, scan_result, forma
         assert len(list(csv.DictReader(io.StringIO(result.stdout)))) == 8
     else:
         assert "Target:" in result.stdout
+    factory.assert_not_called()
+    bridge_factory.assert_not_called()
+
+
+def test_diff_command_is_offline(tmp_path, dependencies, scan_result):
+    _, factory, _, bridge_factory = dependencies
+    previous = tmp_path / "previous.json"
+    current = tmp_path / "current.json"
+    write_json(scan_result, previous)
+    write_json(scan_result, current)
+
+    result = runner.invoke(cli.app, ["diff", str(previous), str(current)])
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert "Target: example.test" in result.stdout
+    assert "Tidak ada perubahan." in result.stdout
     factory.assert_not_called()
     bridge_factory.assert_not_called()
 

@@ -14,7 +14,7 @@ from reconduit.core.go_bridge import (
     EngineTimeoutError,
     GoBridge,
 )
-from reconduit.core.models import HostResult, HttpResult, PortResult, Subdomain
+from reconduit.core.models import HostResult, HttpResult, PortResult, ProbeEndpoint, Subdomain
 from reconduit.pipeline import ReconPipeline
 
 
@@ -56,8 +56,8 @@ def test_pipeline_sequence_deduplication_and_joined_report(deps):
     closed = PortResult("192.0.2.1", 443, False)
     second = PortResult("192.0.2.2", 443, True)
     bridge.portscan.return_value = [first, closed, second, first]
-    web = HttpResult("http://192.0.2.1:80", 200, "Local", "fixture")
-    tls = HttpResult("https://192.0.2.2:443", 302, "", "")
+    web = HttpResult("http://example.test:80", 200, "Local", "fixture", "192.0.2.1", "example.test")
+    tls = HttpResult("https://api.example.test:443", 302, "", "", "192.0.2.2", "api.example.test")
     bridge.httpprobe.return_value = [web, tls, web]
     stages = []
     requested_ports = [80, 443]
@@ -65,6 +65,7 @@ def test_pipeline_sequence_deduplication_and_joined_report(deps):
         " Example.TEST. ",
         ports=requested_ports,
         concurrency=5,
+        rate=30,
         insecure_tls=True,
         progress=stages.append,
     )
@@ -73,8 +74,17 @@ def test_pipeline_sequence_deduplication_and_joined_report(deps):
         call.bridge.resolve(
             ["example.test", "api.example.test", "www.example.test"], concurrency=5
         ),
-        call.bridge.portscan(["192.0.2.1", "192.0.2.2"], ports=(80, 443), concurrency=5),
-        call.bridge.httpprobe([first, second], concurrency=5, insecure_tls=True),
+        call.bridge.portscan(["192.0.2.1", "192.0.2.2"], ports=(80, 443), concurrency=5, rate=30),
+        call.bridge.httpprobe(
+            [
+                ProbeEndpoint("192.0.2.1", 80, "example.test"),
+                ProbeEndpoint("192.0.2.1", 80, "api.example.test"),
+                ProbeEndpoint("192.0.2.2", 443, "api.example.test"),
+            ],
+            concurrency=5,
+            rate=30,
+            insecure_tls=True,
+        ),
     ]
     assert stages == ["crtsh", "resolve", "portscan", "httpprobe"]
     assert result.summary == {
@@ -89,7 +99,7 @@ def test_pipeline_sequence_deduplication_and_joined_report(deps):
     requested_ports.append(8080)
     exported = result.to_dict()
     assert json.loads(json.dumps(exported, allow_nan=False)) == exported
-    assert exported["schema_version"] == 1
+    assert exported["schema_version"] == 2
     assert exported["options"]["ports"] == [80, 443]
     assert exported["options"]["insecure_tls"] is True
     assets = {asset["domain"]: asset for asset in exported["assets"]}
@@ -98,9 +108,9 @@ def test_pipeline_sequence_deduplication_and_joined_report(deps):
         "resolved": False,
         "hosts": [],
     }
-    assert assets["example.test"]["hosts"][0]["ports"][0]["http"] == [web.to_dict()]
-    assert assets["api.example.test"]["hosts"][0]["ports"][0]["http"] == [web.to_dict()]
-    assert assets["api.example.test"]["hosts"][1]["ports"][0]["http"] == [tls.to_dict()]
+    assert assets["example.test"]["hosts"][0]["ports"][0]["http"][0]["url"] == web.url
+    assert assets["api.example.test"]["hosts"][0]["ports"][0]["http"] == []
+    assert assets["api.example.test"]["hosts"][1]["ports"][0]["http"][0]["url"] == tls.url
     started = datetime.fromisoformat(result.started_at)
     finished = datetime.fromisoformat(result.finished_at)
     assert started.utcoffset() == UTC.utcoffset(None)
@@ -141,7 +151,7 @@ def test_no_open_ports_skips_http(deps):
     bridge.portscan.return_value = [PortResult("192.0.2.1", 80, False)]
     stages = []
     result = ReconPipeline().scan("example.test", progress=stages.append)
-    bridge.portscan.assert_called_once_with(["192.0.2.1"], ports=None, concurrency=None)
+    bridge.portscan.assert_called_once_with(["192.0.2.1"], ports=None, concurrency=None, rate=None)
     bridge.httpprobe.assert_not_called()
     assert result.summary["open_endpoints"] == 0
     assert stages == ["crtsh", "resolve", "portscan"]
@@ -180,6 +190,9 @@ def test_failure_propagates_and_stops_later_stages(deps, stage):
         ("example.test", {"ports": "80"}),
         ("example.test", {"concurrency": 0}),
         ("example.test", {"concurrency": True}),
+        ("example.test", {"rate": 0}),
+        ("example.test", {"rate": True}),
+        ("example.test", {"rate": 1_000_001}),
         ("example.test", {"skip_portscan": 1}),
         ("example.test", {"insecure_tls": "false"}),
         ("example.test", {"progress": 42}),

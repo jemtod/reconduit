@@ -9,8 +9,10 @@ from unittest.mock import Mock
 import pytest
 from rich.console import Console
 
+from reconduit.core.models import Subdomain
 from reconduit.report import ReportError, _io
 from reconduit.report.csv_report import render_csv, write_csv
+from reconduit.report.diff import compare_reports, render_diff
 from reconduit.report.json_report import load_json, parse_report, render_json, write_json
 from reconduit.report.rows import FIELDS
 from reconduit.report.terminal import print_summary
@@ -25,10 +27,28 @@ def test_json_round_trip(scan_result, tmp_path):
     assert json.loads(contents) == scan_result.to_dict()
 
 
+def test_schema_v1_report_remains_readable(scan_result):
+    data = scan_result.to_dict()
+    data["schema_version"] = 1
+    data["options"].pop("rate")
+    for port in data["ports"]:
+        port.pop("status")
+        port.pop("latency_ms")
+    for service in data["http"]:
+        service.pop("ip")
+        service.pop("domain")
+
+    loaded = parse_report(data)
+
+    assert loaded.rate is None
+    assert [item.status for item in loaded.ports] == ["open", "open", "unknown"]
+    assert loaded.assets == scan_result.assets
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("schema_version", 2),
+        ("schema_version", 3),
         ("schema_version", True),
         ("domain", "EXAMPLE.TEST"),
         ("started_at", "2026-01-01T00:00:00"),
@@ -157,3 +177,75 @@ def test_terminal_keeps_endpoint_readable_at_80_columns(scan_result):
     )
     assert "192.0.2.1:80" in stream.getvalue()
     assert "http 200" in stream.getvalue()
+
+
+def test_report_diff_detects_domain_ip_tcp_and_http_changes(scan_result):
+    current = replace(
+        scan_result,
+        subdomains=tuple(Subdomain(name) for name in ("example.test", "blog.example.test")),
+        hosts=(
+            replace(scan_result.hosts[0], domain="example.test"),
+            replace(scan_result.hosts[0], domain="blog.example.test", ip="192.0.2.3"),
+        ),
+        ports=(
+            replace(scan_result.ports[0], open=False, status="refused"),
+            replace(scan_result.ports[0], ip="192.0.2.3", port=8443),
+        ),
+        http=(replace(scan_result.http[0], title="Updated"),),
+    )
+
+    changes = compare_reports(scan_result, current)
+
+    assert changes.added_domains == ("blog.example.test",)
+    assert changes.removed_domains == (
+        "dns.example.test",
+        "missing.example.test",
+        "www.example.test",
+    )
+    assert changes.added_ips == ("192.0.2.3",)
+    assert changes.removed_ips == ("192.0.2.2",)
+    assert changes.added_hosts == (("blog.example.test", "192.0.2.3"),)
+    assert changes.removed_hosts == (
+        ("dns.example.test", "192.0.2.2"),
+        ("www.example.test", "192.0.2.1"),
+    )
+    assert [(item["ip"], item["port"]) for item in changes.added_ports] == [("192.0.2.3", 8443)]
+    assert [(item["ip"], item["port"]) for item in changes.removed_ports] == [
+        ("192.0.2.1", 22),
+        ("192.0.2.1", 443),
+    ]
+    assert len(changes.changed_ports) == 1
+    assert changes.changed_ports[0][0]["open"] is True
+    assert changes.changed_ports[0][1]["open"] is False
+    assert changes.changed_ports[0][1]["status"] == "refused"
+    assert [item["title"] for item in changes.added_http] == ["Updated"]
+    assert [item["title"] for item in changes.removed_http] == ['Halo, "dunia" café']
+    rendered = render_diff(changes)
+    assert "Relasi domain-IP:" in rendered
+    assert "Endpoint TCP:" in rendered and "Layanan HTTP:" in rendered
+    assert "~ 192.0.2.1:80" in rendered and "Updated" in rendered
+
+
+def test_report_diff_empty_and_different_targets(scan_result):
+    same = replace(scan_result)
+    changes = compare_reports(scan_result, same)
+    assert not changes.has_changes
+    assert "Tidak ada perubahan." in render_diff(changes)
+
+    slower = replace(
+        scan_result,
+        ports=tuple(replace(item, latency_ms=100) for item in scan_result.ports),
+    )
+    assert not compare_reports(scan_result, slower).has_changes
+
+    with pytest.raises(ReportError, match="Target laporan berbeda"):
+        compare_reports(scan_result, replace(scan_result, domain="other.test"))
+
+
+def test_report_diff_escapes_terminal_controls(scan_result):
+    unsafe = replace(
+        scan_result,
+        http=(replace(scan_result.http[0], title="\x1b[31munsafe\x85"),),
+    )
+    rendered = render_diff(compare_reports(scan_result, unsafe))
+    assert "\x1b" not in rendered and "\x85" not in rendered

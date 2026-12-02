@@ -15,6 +15,7 @@ from reconduit.core.go_bridge import DEFAULT_PROCESS_TIMEOUT, GoBridge, GoBridge
 from reconduit.pipeline import ReconPipeline, ScanResult
 from reconduit.report import ReportError
 from reconduit.report.csv_report import render_csv, write_csv
+from reconduit.report.diff import compare_reports, render_diff
 from reconduit.report.json_report import load_json, render_json, write_json
 from reconduit.report.terminal import plain_text, print_summary
 
@@ -91,6 +92,15 @@ def scan(
     concurrency: Annotated[
         int | None, typer.Option("--concurrency", min=1, help="Batas concurrency tiap tahap Go.")
     ] = None,
+    rate: Annotated[
+        int,
+        typer.Option(
+            "--rate",
+            min=1,
+            max=1_000_000,
+            help="Batas operasi TCP dan HTTP per detik pada setiap tahap (default: 10).",
+        ),
+    ] = 10,
     skip_portscan: Annotated[
         bool, typer.Option("--skip-portscan", help="Hanya enumerasi CT dan DNS resolve.")
     ] = False,
@@ -134,6 +144,7 @@ def scan(
                 target,
                 ports=port_list,
                 concurrency=concurrency,
+                rate=rate,
                 skip_portscan=skip_portscan,
                 insecure_tls=insecure_tls,
                 progress=lambda stage: status.update(Text(_STAGES.get(stage, stage))),
@@ -195,3 +206,22 @@ def version(
     except (GoBridgeError, OSError, TypeError, ValueError) as exc:
         _failed(exc)
     typer.echo(f"reconduit-engine {engine_version}")
+
+
+@app.command()
+def diff(
+    previous: Annotated[
+        Path,
+        typer.Argument(exists=True, dir_okay=False, help="Laporan JSON yang lebih lama."),
+    ],
+    current: Annotated[
+        Path,
+        typer.Argument(exists=True, dir_okay=False, help="Laporan JSON yang lebih baru."),
+    ],
+) -> None:
+    """Bandingkan dua laporan JSON tersimpan tanpa menjalankan scan."""
+    try:
+        changes = compare_reports(load_json(previous), load_json(current))
+        typer.echo(render_diff(changes), nl=False)
+    except (ReportError, OSError, TypeError, ValueError) as exc:
+        _failed(exc)

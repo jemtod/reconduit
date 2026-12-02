@@ -5,7 +5,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from reconduit.core.models import HostResult, HttpResult, PortResult, Subdomain
+from reconduit.core.models import HostResult, HttpResult, PortResult, ProbeEndpoint, Subdomain
 
 
 @pytest.mark.parametrize(
@@ -14,7 +14,16 @@ from reconduit.core.models import HostResult, HttpResult, PortResult, Subdomain
         (Subdomain, {"domain": "contoh.test"}),
         (HostResult, {"domain": "contoh.test", "ip": "192.0.2.1", "resolved": True}),
         (HostResult, {"domain": "gagal.test", "ip": "", "resolved": False}),
-        (PortResult, {"ip": "192.0.2.1", "port": 443, "open": True}),
+        (
+            PortResult,
+            {
+                "ip": "192.0.2.1",
+                "port": 443,
+                "open": True,
+                "status": "open",
+                "latency_ms": 5,
+            },
+        ),
         (
             HttpResult,
             {
@@ -22,6 +31,8 @@ from reconduit.core.models import HostResult, HttpResult, PortResult, Subdomain
                 "status_code": 200,
                 "title": "Halaman café",
                 "server_header": "fixture",
+                "ip": "192.0.2.1",
+                "domain": "",
             },
         ),
     ],
@@ -68,3 +79,12 @@ def test_constructor_checks_types_and_models_are_immutable():
     assert instance.open is False
     with pytest.raises(FrozenInstanceError):
         instance.port = 443
+
+
+def test_port_status_defaults_and_probe_endpoint_payload():
+    assert PortResult("192.0.2.1", 80, True).status == "open"
+    assert ProbeEndpoint("192.0.2.1", 80, "www.example.test").to_dict() == {
+        "ip": "192.0.2.1",
+        "port": 80,
+        "domain": "www.example.test",
+    }

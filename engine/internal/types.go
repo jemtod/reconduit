@@ -16,16 +16,27 @@ type HostResult struct {
 	Resolved bool   `json:"resolved"`
 }
 
-// PortResult records a TCP connect attempt. Only open results are passed to
-// httpprobe; its input accepts the same object with the open field omitted.
+// PortResult records a TCP connect attempt and its classified outcome.
 type PortResult struct {
-	IP   string `json:"ip"`
-	Port int    `json:"port"`
-	Open bool   `json:"open"`
+	IP        string `json:"ip"`
+	Port      int    `json:"port"`
+	Open      bool   `json:"open"`
+	Status    string `json:"status"`
+	LatencyMS int64  `json:"latency_ms"`
 }
 
-// HttpResult describes an HTTP response. Unsuccessful probes produce no item.
+// ProbeEndpoint pins a virtual-host request to an already-scanned IP address.
+// Domain is optional and supplies the HTTP Host header and TLS SNI name.
+type ProbeEndpoint struct {
+	IP     string `json:"ip"`
+	Port   int    `json:"port"`
+	Domain string `json:"domain,omitempty"`
+}
+
+// HttpResult describes an HTTP response and the IP to which it was pinned.
 type HttpResult struct {
+	IP           string `json:"ip"`
+	Domain       string `json:"domain"`
 	URL          string `json:"url"`
 	StatusCode   int    `json:"status_code"`
 	Title        string `json:"title"`

@@ -3,7 +3,9 @@
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields
 from functools import cache
+from ipaddress import IPv4Address, IPv6Address
 from typing import Self, get_type_hints
+from urllib.parse import urlsplit
 
 
 @cache
@@ -56,6 +58,32 @@ class PortResult(_JSONModel):
     ip: str
     port: int
     open: bool = False
+    status: str = "unknown"
+    latency_ms: int = 0
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.status == "unknown" and self.open:
+            object.__setattr__(self, "status", "open")
+        if self.status not in {"open", "refused", "timeout", "unreachable", "error", "unknown"}:
+            raise ValueError("PortResult.status tidak dikenal")
+        if self.open != (self.status == "open"):
+            raise ValueError("PortResult.open harus sesuai dengan status")
+        if self.latency_ms < 0:
+            raise ValueError("PortResult.latency_ms tidak boleh negatif")
+
+
+@dataclass(frozen=True, slots=True)
+class ProbeEndpoint:
+    ip: str
+    port: int
+    domain: str = ""
+
+    def to_dict(self) -> dict[str, str | int]:
+        result: dict[str, str | int] = {"ip": self.ip, "port": self.port}
+        if self.domain:
+            result["domain"] = self.domain
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,3 +92,29 @@ class HttpResult(_JSONModel):
     status_code: int
     title: str
     server_header: str
+    ip: str = ""
+    domain: str = ""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.ip and self.domain:
+            return
+        try:
+            hostname = urlsplit(self.url).hostname
+        except ValueError:
+            return
+        if not hostname:
+            return
+        if not self.ip:
+            try:
+                address = IPv4Address(hostname)
+            except ValueError:
+                try:
+                    IPv6Address(hostname)
+                except ValueError:
+                    if not self.domain:
+                        object.__setattr__(self, "domain", hostname.lower())
+                else:
+                    object.__setattr__(self, "ip", hostname)
+            else:
+                object.__setattr__(self, "ip", str(address))

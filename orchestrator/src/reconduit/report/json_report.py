@@ -53,14 +53,19 @@ def parse_report(data: object) -> ScanResult:
             },
             "laporan",
         )
-        if type(record["schema_version"]) is not int or record["schema_version"] != 1:
-            raise ValueError("schema_version yang didukung adalah 1")
+        schema_version = record["schema_version"]
+        if type(schema_version) is not int or schema_version not in {1, 2}:
+            raise ValueError("schema_version yang didukung adalah 1 atau 2")
         domain = normalize_domain(record["domain"])
         if domain != record["domain"]:
             raise ValueError("domain target harus sudah dinormalisasi")
-        options = _fields(
-            record["options"], {"ports", "concurrency", "skip_portscan", "insecure_tls"}, "options"
-        )
+        option_fields = {"ports", "concurrency", "skip_portscan", "insecure_tls"}
+        if schema_version == 2:
+            option_fields.add("rate")
+        options = _fields(record["options"], option_fields, "options")
+        rate = options.get("rate")
+        if rate is not None and (type(rate) is not int or not 1 <= rate <= 1_000_000):
+            raise ValueError("rate harus berupa integer dalam rentang 1..1000000")
         requested_ports = _validate_options(
             options["ports"],
             options["concurrency"],
@@ -82,12 +87,13 @@ def parse_report(data: object) -> ScanResult:
             domain=domain,
             subdomains=_items(record["subdomains"], Subdomain),
             hosts=_items(record["hosts"], HostResult),
-            ports=_items(record["ports"], PortResult),
-            http=_items(record["http"], HttpResult),
+            ports=_port_items(record["ports"], schema_version),
+            http=_http_items(record["http"], schema_version),
             started_at=record["started_at"],
             finished_at=record["finished_at"],
             requested_ports=requested_ports,
             concurrency=options["concurrency"],
+            rate=rate,
             skip_portscan=options["skip_portscan"],
             insecure_tls=options["insecure_tls"],
         )
@@ -112,6 +118,9 @@ def parse_report(data: object) -> ScanResult:
         opened = {(p.ip, p.port) for p in result.ports if p.open}
         if any(_http_endpoint(h) not in opened for h in result.http):
             raise ValueError("hasil HTTP tidak merujuk endpoint terbuka")
+        domain_ips = {(host.domain, host.ip) for host in result.hosts if host.resolved}
+        if any(h.domain and (h.domain, h.ip) not in domain_ips for h in result.http):
+            raise ValueError("hasil HTTP memuat domain/IP yang tidak tercatat pada DNS")
         if result.skip_portscan and (result.ports or result.http):
             raise ValueError("laporan skip_portscan tidak boleh memiliki hasil TCP/HTTP")
         if record["summary"] != result.summary or record["assets"] != result.assets:
@@ -119,6 +128,45 @@ def parse_report(data: object) -> ScanResult:
         return result
     except (TypeError, ValueError, GoBridgeError, RecursionError) as exc:
         raise ReportError(f"Laporan JSON tidak valid: {exc}") from exc
+
+
+def _port_items(data: object, schema_version: int) -> tuple[PortResult, ...]:
+    if schema_version == 2:
+        return _items(data, PortResult)
+    if not isinstance(data, list):
+        raise TypeError("daftar PortResult harus berupa array")
+    results = []
+    for item in data:
+        if not isinstance(item, dict) or set(item) != {"ip", "port", "open"}:
+            raise ValueError("field PortResult v1 tidak sesuai skema")
+        results.append(
+            PortResult(
+                ip=item["ip"],
+                port=item["port"],
+                open=item["open"],
+                status="open" if item["open"] is True else "unknown",
+                latency_ms=0,
+            )
+        )
+    return tuple(results)
+
+
+def _http_items(data: object, schema_version: int) -> tuple[HttpResult, ...]:
+    if schema_version == 2:
+        return _items(data, HttpResult)
+    if not isinstance(data, list):
+        raise TypeError("daftar HttpResult harus berupa array")
+    results = []
+    for item in data:
+        if not isinstance(item, dict) or set(item) != {
+            "url",
+            "status_code",
+            "title",
+            "server_header",
+        }:
+            raise ValueError("field HttpResult v1 tidak sesuai skema")
+        results.append(HttpResult(**item))
+    return tuple(results)
 
 
 def load_json(path: str | os.PathLike[str]) -> ScanResult:
